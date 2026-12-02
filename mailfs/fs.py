@@ -55,6 +55,10 @@ log = logging.getLogger(__name__)
 TTL: Final = 1.0
 SEND_DIR: Final = "send"
 META_DIR: Final = ".mailfs"
+SEARCH_DIR: Final = ".search"
+# How long one query's results answer lookups before the index is asked again.
+SEARCH_TTL: Final = 2.0
+RECENT_SEARCHES: Final = 20
 STATUS: Final = "status"
 CTL: Final = "ctl"
 PAUSED: Final = "paused"
@@ -78,6 +82,12 @@ class K(Enum):
     SEND = "send"
     PENDING_SEND = "pending-send"
     UPLOAD = "upload"
+    SEARCHES = "searches"
+    """<account>/.search/: one directory per query looked up."""
+    SEARCH = "search"
+    """<account>/.search/<query>/, path = (query,)."""
+    HIT = "hit"
+    """A symlink in a query directory, name = link name."""
 
 
 # (kind, account, mailbox path or mailbox name, file name). Unused parts are "".
@@ -204,6 +214,47 @@ class MailFs(pyfuse3.Operations):
         self._sizes: dict[MessageRef, int] = {}
         self._uid, self._gid = owner or (os.getuid(), os.getgid())
         self._started = time.time()
+        # Per account, the queries looked up, newest first.
+        self._recent: dict[str, list[str]] = {}
+        # (account, query) -> (when, link name -> target).
+        self._hits: dict[tuple[str, str], tuple[float, dict[str, str]]] = {}
+
+    async def _search(self, account: str, query: str, *, fresh: bool = False) -> dict[str, str]:
+        """A query's results as symlinks: rank-prefixed name -> relative target."""
+        cached = self._hits.get((account, query))
+        if cached and not fresh and time.monotonic() - cached[0] < SEARCH_TTL:
+            return cached[1]
+        acct = self._account(account)
+        if acct.cache is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        refs = await acct.cache.search(query)
+        view = acct.view
+        # Where each message shows now: in paused mode, a moved message's
+        # link points at its place in the overlay.
+        where = {
+            entry.source: (box.name, name)
+            for box in view.mailboxes.values()
+            for name, entry in box.entries.items()
+            if isinstance(entry.source, MessageRef)
+        }
+        paths = {mailbox: path for path, mailbox in _tree(view).items() if mailbox}
+        links: dict[str, str] = {}
+        for rank, ref in enumerate(refs, 1):
+            located = where.get(ref)
+            path = paths.get(located[0]) if located else None
+            if located is None or path is None:
+                continue
+            name = located[1]
+            links[f"{rank:03d}_{'+'.join(path)}+{name}"] = "../../" + "/".join((*path, name))
+        self._hits[(account, query)] = (time.monotonic(), links)
+        recent = self._recent.setdefault(account, [])
+        if query in recent:
+            recent.remove(query)
+        recent.insert(0, query)
+        for old in recent[RECENT_SEARCHES:]:
+            self._hits.pop((account, old), None)
+        del recent[RECENT_SEARCHES:]
+        return links
 
     # Resolution -----------------------------------------------------------
 
@@ -243,7 +294,7 @@ class MailFs(pyfuse3.Operations):
                     if len(p) == depth + 1 and p[:depth] == path:
                         out[p[-1]] = (K.BOX, account, p, "")
                 if kind is K.ACCOUNT:
-                    for special in (SEND_DIR, META_DIR):
+                    for special in (SEND_DIR, META_DIR, SEARCH_DIR):
                         if special in out:
                             log.warning(
                                 "%s: mailbox %r is hidden by %s/",
@@ -253,6 +304,8 @@ class MailFs(pyfuse3.Operations):
                             )
                     out[SEND_DIR] = (K.SEND, account, (), "")
                     out[META_DIR] = (K.META, account, (), "")
+                    if acct.cache is not None:
+                        out[SEARCH_DIR] = (K.SEARCHES, account, (), "")
                 else:
                     mailbox = tree.get(path)
                     box = acct.view.mailboxes.get(mailbox) if mailbox else None
@@ -263,6 +316,13 @@ class MailFs(pyfuse3.Operations):
                 acct = self._account(account)
                 for name in acct.view.sends:
                     out[name] = (K.PENDING_SEND, account, (), name)
+            case K.SEARCHES:
+                for query in self._recent.get(account, []):
+                    out[query] = (K.SEARCH, account, (query,), "")
+            case K.SEARCH:
+                hits = self._hits.get((account, path[0]))
+                for name in hits[1] if hits else {}:
+                    out[name] = (K.HIT, account, path, name)
             case K.META:
                 acct = self._account(account)
                 out[STATUS] = (K.META_FILE, account, (), STATUS)
@@ -304,6 +364,15 @@ class MailFs(pyfuse3.Operations):
                 mode = stat.S_IFDIR | 0o755
             case K.SEND:
                 mode = stat.S_IFDIR | 0o755
+            case K.SEARCHES | K.SEARCH:
+                mode = stat.S_IFDIR | 0o555
+            case K.HIT:
+                hits = self._hits.get((key[1], key[2][0]))
+                target = hits[1].get(key[3]) if hits else None
+                if target is None:
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                mode = stat.S_IFLNK | 0o777
+                size = len(os.fsencode(target))
             case K.MESSAGE:
                 _, entry = self._message(key)
                 mode = stat.S_IFREG | 0o444
@@ -352,8 +421,19 @@ class MailFs(pyfuse3.Operations):
     async def lookup(
         self, parent_inode: int, name: bytes, ctx: pyfuse3.RequestContext
     ) -> pyfuse3.EntryAttributes:
-        children = self._children(self.inodes.key(parent_inode))
-        child = children.get(os.fsdecode(name))
+        parent = self.inodes.key(parent_inode)
+        text = os.fsdecode(name)
+        if parent[0] is K.SEARCHES:
+            # Any name is a query; looking it up runs it. A dot name is a
+            # tool probing (.git, .hidden), not a search.
+            if text.startswith("."):
+                raise pyfuse3.FUSEError(errno.ENOENT)
+            await self._search(parent[1], text)
+            return self._attrs((K.SEARCH, parent[1], (text,), ""))
+        if parent[0] is K.SEARCH:
+            await self._search(parent[1], parent[2][0])
+        children = self._children(parent)
+        child = children.get(text)
         if child is None:
             raise pyfuse3.FUSEError(errno.ENOENT)
         return self._attrs(child)
@@ -404,6 +484,8 @@ class MailFs(pyfuse3.Operations):
     @_guard
     async def opendir(self, inode: int, ctx: pyfuse3.RequestContext) -> int:
         key = self.inodes.key(inode)
+        if key[0] is K.SEARCH:
+            await self._search(key[1], key[2][0], fresh=True)
         listing = sorted(self._children(key).items())
         fh = self._new_fh()
         self._dirs[fh] = listing
@@ -457,6 +539,15 @@ class MailFs(pyfuse3.Operations):
     @_guard
     async def rmdir(self, parent_inode: int, name: bytes, ctx: pyfuse3.RequestContext) -> None:
         parent = self.inodes.key(parent_inode)
+        if parent[0] is K.SEARCHES:
+            # Forgetting a query: it leaves the listing; nothing else changes.
+            query = os.fsdecode(name)
+            recent = self._recent.get(parent[1], [])
+            if query not in recent:
+                raise pyfuse3.FUSEError(errno.ENOENT)
+            recent.remove(query)
+            self._hits.pop((parent[1], query), None)
+            return
         child = self._children(parent).get(os.fsdecode(name))
         if child is None:
             raise pyfuse3.FUSEError(errno.ENOENT)
@@ -698,6 +789,15 @@ class MailFs(pyfuse3.Operations):
                 await acct.submit(RenameMailbox(old, new))
             case _:
                 raise pyfuse3.FUSEError(errno.EPERM)
+
+    @_guard
+    async def readlink(self, inode: int, ctx: pyfuse3.RequestContext) -> bytes:
+        key = self.inodes.key(inode)
+        hits = self._hits.get((key[1], key[2][0])) if key[0] is K.HIT else None
+        target = hits[1].get(key[3]) if hits else None
+        if target is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return os.fsencode(target)
 
     # Extended attributes --------------------------------------------------
 
