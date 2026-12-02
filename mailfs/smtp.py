@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 import re
 import socket
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 TIMEOUT: Final = 120.0
+TEARDOWN_TIMEOUT: Final = 5.0
 MAX_LINE: Final = 65536
 
 
@@ -75,6 +77,50 @@ class _Session:
         log.debug("C: %s", "<credentials>" if secret else line)
         await self.stream.send(line.encode() + b"\r\n")
 
+    async def ehlo(self) -> set[str]:
+        # gethostname, not getfqdn: getfqdn resolves DNS and blocks the loop.
+        await self.send(f"EHLO {socket.gethostname() or 'localhost'}")
+        return {line.split(" ")[0].upper() for line in await self.reply("EHLO", 250)}
+
+
+async def _deliver(
+    s: _Session,
+    endpoint: SmtpEndpoint,
+    context: ssl.SSLContext,
+    credentials: tuple[str, str],
+    sender: str,
+    recipients: list[str],
+    message: bytes,
+) -> None:
+    """Everything up to and including the server accepting the message."""
+    await s.reply("greeting", 220)
+    features = await s.ehlo()
+    if endpoint.tls is TlsMode.STARTTLS:
+        if "STARTTLS" not in features:
+            raise SmtpError("STARTTLS", 0, "server does not offer STARTTLS")
+        await s.send("STARTTLS")
+        await s.reply("STARTTLS", 220)
+        s.rebind(
+            await TLSStream.wrap(
+                s.stream, hostname=endpoint.host, ssl_context=context, standard_compatible=False
+            )
+        )
+        features = await s.ehlo()
+    user, password = credentials
+    token = base64.b64encode(f"\0{user}\0{password}".encode()).decode()
+    await s.send(f"AUTH PLAIN {token}", secret=True)
+    await s.reply("AUTH", 235)
+    utf8 = " SMTPUTF8" if "SMTPUTF8" in features and not message.isascii() else ""
+    await s.send(f"MAIL FROM:<{sender}>{utf8}")
+    await s.reply("MAIL FROM", 250)
+    for rcpt in recipients:
+        await s.send(f"RCPT TO:<{rcpt}>")
+        await s.reply(f"RCPT TO {rcpt}", 250, 251)
+    await s.send("DATA")
+    await s.reply("DATA", 354)
+    await s.stream.send(dot_stuff(message))
+    await s.reply("message", 250)
+
 
 async def send_message(
     endpoint: SmtpEndpoint,
@@ -84,46 +130,42 @@ async def send_message(
     recipients: list[str],
     message: bytes,
 ) -> None:
-    """Submit one message. Raises SmtpError on any refusal, before or after DATA."""
+    """Submit one message. Raises on any failure up to the server accepting it.
+
+    After the 250 for the message, nothing raises: QUIT and the close can
+    still fail, and a caller that saw that as a failure would send again.
+    """
     if not recipients:
         raise ValueError("no recipients")
     context = endpoint.ssl_context or ssl.create_default_context()
     with anyio.fail_after(TIMEOUT):
-        stream: ByteStream
-        if endpoint.tls is TlsMode.TLS:
-            stream = await anyio.connect_tcp(
-                endpoint.host, endpoint.port, tls=True, ssl_context=context
-            )
-        else:
-            stream = await anyio.connect_tcp(endpoint.host, endpoint.port)
-        async with stream:
-            s = _Session(stream)
-            await s.reply("greeting", 220)
-            helo = socket.getfqdn() or "localhost"
-            await s.send(f"EHLO {helo}")
-            features = {line.split(" ")[0].upper(): line for line in await s.reply("EHLO", 250)}
-            if endpoint.tls is TlsMode.STARTTLS:
-                if "STARTTLS" not in features:
-                    raise SmtpError("STARTTLS", 0, "server does not offer STARTTLS")
-                await s.send("STARTTLS")
-                await s.reply("STARTTLS", 220)
-                tls = await TLSStream.wrap(stream, hostname=endpoint.host, ssl_context=context)
-                s.rebind(tls)
-                await s.send(f"EHLO {helo}")
-                features = {line.split(" ")[0].upper(): line for line in await s.reply("EHLO", 250)}
-            token = base64.b64encode(f"\0{user}\0{password}".encode()).decode()
-            await s.send(f"AUTH PLAIN {token}", secret=True)
-            await s.reply("AUTH", 235)
-            utf8 = " SMTPUTF8" if "SMTPUTF8" in features and not message.isascii() else ""
-            await s.send(f"MAIL FROM:<{sender}>{utf8}")
-            await s.reply("MAIL FROM", 250)
-            for rcpt in recipients:
-                await s.send(f"RCPT TO:<{rcpt}>")
-                await s.reply(f"RCPT TO {rcpt}", 250, 251)
-            await s.send("DATA")
-            await s.reply("DATA", 354)
-            await s.stream.send(dot_stuff(message))
-            await s.reply("message", 250)
-            await s.send("QUIT")
-            with anyio.move_on_after(5):
+        stream: ByteStream = await anyio.connect_tcp(
+            endpoint.host,
+            endpoint.port,
+            tls=endpoint.tls is TlsMode.TLS,
+            ssl_context=context if endpoint.tls is TlsMode.TLS else None,
+            tls_standard_compatible=False,
+        )
+    s = _Session(stream)
+    try:
+        with anyio.fail_after(TIMEOUT):
+            await _deliver(s, endpoint, context, (user, password), sender, recipients, message)
+        # Accepted. The outcome is settled; teardown faults are only logged.
+        try:
+            with anyio.fail_after(TEARDOWN_TIMEOUT):
+                await s.send("QUIT")
                 await s.reply("QUIT", 221)
+        except (
+            OSError,
+            TimeoutError,
+            SmtpError,
+            anyio.EndOfStream,
+            anyio.BrokenResourceError,
+        ) as exc:
+            log.debug("SMTP QUIT after acceptance failed: %r", exc)
+    finally:
+        with (
+            anyio.CancelScope(shield=True),
+            contextlib.suppress(OSError, anyio.BrokenResourceError),
+        ):
+            await s.stream.aclose()

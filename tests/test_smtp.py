@@ -22,9 +22,16 @@ def test_dot_stuff() -> None:
 
 
 class FakeSmtp:
-    def __init__(self, server_ctx: ssl.SSLContext | None, *, refuse_rcpt: bool = False) -> None:
+    def __init__(
+        self,
+        server_ctx: ssl.SSLContext | None,
+        *,
+        refuse_rcpt: bool = False,
+        hang_up_after_accept: bool = False,
+    ) -> None:
         self.server_ctx = server_ctx
         self.refuse_rcpt = refuse_rcpt
+        self.hang_up_after_accept = hang_up_after_accept
         self.commands: list[str] = []
         self.data = b""
 
@@ -47,7 +54,12 @@ class FakeSmtp:
             elif verb == "STARTTLS":
                 await say("220 go")
                 assert self.server_ctx is not None
-                stream = await TLSStream.wrap(stream, server_side=True, ssl_context=self.server_ctx)
+                stream = await TLSStream.wrap(
+                    stream,
+                    server_side=True,
+                    ssl_context=self.server_ctx,
+                    standard_compatible=False,
+                )
                 reader = BufferedByteReceiveStream(stream)
                 tls_done = True
             elif verb == "AUTH":
@@ -59,6 +71,9 @@ class FakeSmtp:
                 await say("354 go")
                 self.data = await reader.receive_until(b"\r\n.\r\n", 1 << 20)
                 await say("250 queued")
+                if self.hang_up_after_accept:
+                    await stream.aclose()
+                    return
             elif verb == "QUIT":
                 await say("221 bye")
                 return
@@ -116,3 +131,15 @@ async def test_refused_recipient_raises() -> None:
     fake = FakeSmtp(None, refuse_rcpt=True)
     with pytest.raises(SmtpError, match="550"):
         await _run(fake, TlsMode.PLAIN, None)
+
+
+async def test_hang_up_after_accept_is_success() -> None:
+    # The mail is out; reporting failure here would make the caller resend it.
+    ca = trustme.CA()
+    server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ca.issue_cert("127.0.0.1").configure_cert(server_ctx)
+    client_ctx = ssl.create_default_context()
+    ca.configure_trust(client_ctx)
+    fake = FakeSmtp(server_ctx, hang_up_after_accept=True)
+    await _run(fake, TlsMode.STARTTLS, client_ctx)
+    assert fake.commands[-1].startswith("DATA")
