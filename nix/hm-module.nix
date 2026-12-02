@@ -3,10 +3,19 @@
   lib,
   pkgs,
   ...
-}:
+}@args:
 
 let
   cfg = config.services.mailfs;
+  # Special arguments of home-manager's NixOS and nix-darwin modules, absent
+  # standalone. Not `osConfig ? null` in the signature: the module system
+  # then looks the name up in _module.args, and standalone that throws.
+  osConfig = args.osConfig or null;
+  osClass = args.osClass or null;
+  # Only a NixOS host can be asked. Standalone, the setuid fusermount3 is the
+  # distribution's business, out of sight of this evaluation.
+  hostHasFusermount =
+    osClass != "nixos" || osConfig == null || osConfig.security.wrappers ? fusermount3;
   accounts = import ./accounts.nix { inherit lib; };
   configFile = (pkgs.formats.toml { }).generate "mailfs.toml" {
     accounts = lib.mapAttrs accounts.toToml cfg.accounts;
@@ -66,6 +75,14 @@ in
       {
         assertion = cfg.accounts != { };
         message = "services.mailfs: configure at least one account.";
+      }
+      {
+        assertion = hostHasFusermount;
+        message = ''
+          services.mailfs: this NixOS host has no setuid fusermount3, so the
+          mount would fail with "Operation not permitted". Enable it in the
+          NixOS configuration: programs.mailfs.enable = true (from mailfs's
+          NixOS module) or programs.fuse.enable = true.'';
       }
     ]
     ++ accounts.assertions "services.mailfs" cfg.accounts;

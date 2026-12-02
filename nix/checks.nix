@@ -46,6 +46,37 @@ let
   execStart = lib.concatStringsSep " " (
     lib.toList home.config.systemd.user.services.mailfs.Service.ExecStart
   );
+
+  # home-manager as a NixOS module, with or without the setuid fusermount3.
+  # True when the mailfs fusermount3 assertion fails.
+  fusermountMissingUnder =
+    fuse:
+    let
+      system = nixos {
+        imports = [ "${home-manager}/nixos" ];
+        programs.fuse.enable = fuse;
+        boot.isContainer = true;
+        system.stateVersion = lib.trivial.release;
+        users.users.alice.isNormalUser = true;
+        home-manager.users.alice = {
+          imports = [ ./hm-module.nix ];
+          home.stateVersion = lib.trivial.release;
+          services.mailfs = {
+            enable = true;
+            package = mailfs;
+            accounts.work = {
+              user = "alice@example.org";
+              imap.host = "imap.example.org";
+              smtp.host = "smtp.example.org";
+              passwordFile = "/run/secrets/mail-work";
+            };
+          };
+        };
+      };
+    in
+    lib.any (
+      a: !a.assertion && lib.hasInfix "no setuid fusermount3" a.message
+    ) system.config.assertions;
 in
 {
   # The unit and loopback suite runs in the package's checkPhase.
@@ -90,8 +121,13 @@ in
     emptyFile;
 
   # The generated config names the secret's path and carries no secret; the
-  # service runs the package with that config, paused.
+  # service runs the package with that config, paused. Standalone, with no
+  # osConfig, the fusermount3 assertion holds; under NixOS it follows
+  # programs.fuse.
   home-module =
+    assert !(lib.any (a: !a.assertion) home.config.assertions);
+    assert fusermountMissingUnder false;
+    assert !(fusermountMissingUnder true);
     assert lib.hasInfix "--paused" execStart;
     assert lib.hasInfix "-mailfs-${mailfs.version}/bin/mailfs --config" execStart;
     runCommand "mailfs-home-module" { config = home.config.xdg.configFile."mailfs/config.toml".source; }
