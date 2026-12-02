@@ -1,0 +1,742 @@
+"""The pyfuse3 operations.
+
+    <mount>/<account>/<mailbox>/.../000042_Subject.eml   one message, read-only
+    <mount>/<account>/send/                              write a file here to send it
+    <mount>/<account>/.mailfs/status                     JSON: connection, pause, pending ops
+    <mount>/<account>/.mailfs/ctl                        write: pause resume commit discard sync
+    <mount>/<account>/.mailfs/paused                     exists while paused; touch / rm
+
+Writes into a mailbox directory or `send/` are uploads: held in memory and
+acted on once, when the file is closed after writing or renamed to its final
+name. A name that starts with a dot is never acted on, so an editor's swap
+file or rsync's temporary is just a local scratch file.
+
+An exception out of a handler other than FUSEError ends pyfuse3.main() and
+leaves a dead mount, so every handler goes through `_guard`.
+"""
+
+from __future__ import annotations
+
+import errno
+import functools
+import json
+import logging
+import os
+import stat
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Concatenate, Final
+
+import pyfuse3
+
+from .account import REMOTE_ERRORS, StaleRef
+from .compose import ComposeError, compose
+from .model import (
+    Append,
+    CreateMailbox,
+    DeleteMailbox,
+    Entry,
+    Expunge,
+    MessageRef,
+    Move,
+    RenameMailbox,
+    Send,
+    SetFlags,
+)
+
+if TYPE_CHECKING:
+    from .account import Account
+    from .model import View
+
+log = logging.getLogger(__name__)
+
+TTL: Final = 1.0
+SEND_DIR: Final = "send"
+META_DIR: Final = ".mailfs"
+STATUS: Final = "status"
+CTL: Final = "ctl"
+PAUSED: Final = "paused"
+XATTR_FLAGS: Final = "user.mail.flags"
+XATTRS_RO: Final = (
+    "user.mail.subject",
+    "user.mail.from",
+    "user.mail.uid",
+    "user.mail.mailbox",
+)
+UNSETTABLE_FLAGS: Final = frozenset({"\\Recent"})
+
+
+class K(Enum):
+    ROOT = "root"
+    ACCOUNT = "account"
+    BOX = "box"
+    MESSAGE = "message"
+    META = "meta"
+    META_FILE = "meta-file"
+    SEND = "send"
+    PENDING_SEND = "pending-send"
+    UPLOAD = "upload"
+
+
+# (kind, account, mailbox path or mailbox name, file name). Unused parts are "".
+type Key = tuple[K, str, tuple[str, ...], str]
+ROOT_KEY: Final[Key] = (K.ROOT, "", (), "")
+
+
+class InodeTable:
+    def __init__(self) -> None:
+        self._by_key: dict[Key, int] = {ROOT_KEY: pyfuse3.ROOT_INODE}
+        self._by_ino: dict[int, Key] = {pyfuse3.ROOT_INODE: ROOT_KEY}
+        self._next = pyfuse3.ROOT_INODE + 1
+
+    def ino(self, key: Key) -> int:
+        found = self._by_key.get(key)
+        if found is not None:
+            return found
+        ino, self._next = self._next, self._next + 1
+        self._by_key[key] = ino
+        self._by_ino[ino] = key
+        return ino
+
+    def key(self, ino: int) -> Key:
+        found = self._by_ino.get(ino)
+        if found is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return found
+
+
+@dataclass(slots=True)
+class Upload:
+    data: bytearray = field(default_factory=bytearray)
+    mtime: float = field(default_factory=time.time)
+    dirty: bool = False
+
+
+class HandleKind(Enum):
+    READ = "read"
+    UPLOAD = "upload"
+    CTL = "ctl"
+
+
+@dataclass(slots=True)
+class Handle:
+    key: Key
+    kind: HandleKind
+    data: bytes | bytearray = b""
+    upload: Upload | None = None
+
+
+def _guard[**P, R](
+    fn: Callable[Concatenate[MailFs, P], Awaitable[R]],
+) -> Callable[Concatenate[MailFs, P], Awaitable[R]]:
+    @functools.wraps(fn)
+    async def wrapper(self: MailFs, *args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return await fn(self, *args, **kwargs)
+        except pyfuse3.FUSEError:
+            raise
+        except StaleRef as exc:
+            log.info("%s: %s", fn.__name__, exc)
+            raise pyfuse3.FUSEError(errno.ENOENT) from exc
+        except ComposeError as exc:
+            log.warning("%s: %s", fn.__name__, exc)
+            raise pyfuse3.FUSEError(errno.EINVAL) from exc
+        except REMOTE_ERRORS as exc:
+            log.warning("%s: %s", fn.__name__, exc)
+            raise pyfuse3.FUSEError(errno.EIO) from exc
+        except Exception as exc:
+            # Anything else would end pyfuse3.main() and strand the mount.
+            log.exception("%s failed", fn.__name__)
+            raise pyfuse3.FUSEError(errno.EIO) from exc
+
+    return wrapper
+
+
+def _tree(view: View) -> dict[tuple[str, ...], str | None]:
+    """Directory path -> IMAP mailbox name, or None for a path only implied."""
+    tree: dict[tuple[str, ...], str | None] = {}
+    for name, box in view.mailboxes.items():
+        parts = name.split(box.delimiter) if box.delimiter else [name]
+        # A mailbox whose delimiter is not "/" may still have "/" in a name.
+        path = tuple(p.replace("/", "\N{DIVISION SLASH}") or "_" for p in parts)
+        for i in range(1, len(path)):
+            tree.setdefault(path[:i], None)
+        tree[path] = name
+    return tree
+
+
+def _scratch(name: str) -> bool:
+    return name.startswith(".")
+
+
+class MailFs(pyfuse3.Operations):
+    supports_dot_lookup = False
+    enable_writeback_cache = False
+
+    def __init__(self, accounts: dict[str, Account]) -> None:
+        super().__init__()
+        self.accounts = accounts
+        self.inodes = InodeTable()
+        self._handles: dict[int, Handle] = {}
+        self._dirs: dict[int, list[tuple[str, Key]]] = {}
+        self._fh = 0
+        self._uploads: dict[Key, Upload] = {}
+        self._sizes: dict[MessageRef, int] = {}
+        self._uid = os.getuid()
+        self._gid = os.getgid()
+        self._started = time.time()
+
+    # Resolution -----------------------------------------------------------
+
+    def _account(self, name: str) -> Account:
+        acct = self.accounts.get(name)
+        if acct is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return acct
+
+    def _mailbox_of(self, acct: Account, path: tuple[str, ...]) -> str | None:
+        tree = _tree(acct.view)
+        if path not in tree:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return tree[path]
+
+    def _message(self, key: Key) -> tuple[Account, Entry]:
+        acct = self._account(key[1])
+        mailbox = self._mailbox_of(acct, key[2])
+        box = acct.view.mailboxes.get(mailbox) if mailbox else None
+        entry = box.entries.get(key[3]) if box else None
+        if entry is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return acct, entry
+
+    def _children(self, key: Key) -> dict[str, Key]:
+        kind, account, path, _ = key
+        out: dict[str, Key] = {}
+        match kind:
+            case K.ROOT:
+                for name in self.accounts:
+                    out[name] = (K.ACCOUNT, name, (), "")
+            case K.ACCOUNT | K.BOX:
+                acct = self._account(account)
+                tree = _tree(acct.view)
+                depth = len(path)
+                for p in tree:
+                    if len(p) == depth + 1 and p[:depth] == path:
+                        out[p[-1]] = (K.BOX, account, p, "")
+                if kind is K.ACCOUNT:
+                    for special in (SEND_DIR, META_DIR):
+                        if special in out:
+                            log.warning(
+                                "%s: mailbox %r is hidden by %s/",
+                                account,
+                                special,
+                                special,
+                            )
+                    out[SEND_DIR] = (K.SEND, account, (), "")
+                    out[META_DIR] = (K.META, account, (), "")
+                else:
+                    mailbox = tree.get(path)
+                    box = acct.view.mailboxes.get(mailbox) if mailbox else None
+                    if box is not None:
+                        for name in box.entries:
+                            out[name] = (K.MESSAGE, account, path, name)
+            case K.SEND:
+                acct = self._account(account)
+                for name in acct.view.sends:
+                    out[name] = (K.PENDING_SEND, account, (), name)
+            case K.META:
+                acct = self._account(account)
+                out[STATUS] = (K.META_FILE, account, (), STATUS)
+                out[CTL] = (K.META_FILE, account, (), CTL)
+                if acct.journal.paused:
+                    out[PAUSED] = (K.META_FILE, account, (), PAUSED)
+            case _:
+                raise pyfuse3.FUSEError(errno.ENOTDIR)
+        if kind in (K.BOX, K.SEND):
+            for up_key in self._uploads:
+                parent = self._upload_parent(up_key)
+                if parent == key:
+                    out[up_key[3]] = up_key
+        return out
+
+    @staticmethod
+    def _upload_key(parent: Key, name: str) -> Key:
+        # The send dir's uploads live under a path no mailbox can have.
+        path = ("\0send",) if parent[0] is K.SEND else parent[2]
+        return (K.UPLOAD, parent[1], path, name)
+
+    @staticmethod
+    def _upload_parent(key: Key) -> Key:
+        if key[2] == ("\0send",):
+            return (K.SEND, key[1], (), "")
+        return (K.BOX, key[1], key[2], "")
+
+    # Attributes -----------------------------------------------------------
+
+    def _attrs(self, key: Key) -> pyfuse3.EntryAttributes:
+        kind = key[0]
+        mode: int
+        size = 0
+        mtime = self._started
+        match kind:
+            case K.ROOT | K.ACCOUNT | K.BOX | K.META:
+                if kind is K.BOX:
+                    self._mailbox_of(self._account(key[1]), key[2])
+                mode = stat.S_IFDIR | 0o755
+            case K.SEND:
+                mode = stat.S_IFDIR | 0o755
+            case K.MESSAGE:
+                _, entry = self._message(key)
+                mode = stat.S_IFREG | 0o444
+                size = (
+                    self._sizes.get(entry.source, entry.size)
+                    if isinstance(entry.source, MessageRef)
+                    else entry.size
+                )
+                mtime = entry.mtime or self._started
+            case K.PENDING_SEND:
+                op = self._account(key[1]).view.sends.get(key[3])
+                if op is None:
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                mode = stat.S_IFREG | 0o444
+                size = len(op.stored)
+            case K.UPLOAD:
+                upload = self._uploads.get(key)
+                if upload is None:
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                mode = stat.S_IFREG | 0o644
+                size = len(upload.data)
+                mtime = upload.mtime
+            case K.META_FILE:
+                acct = self._account(key[1])
+                if key[3] == PAUSED and not acct.journal.paused:
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                mode = stat.S_IFREG | (
+                    0o600 if key[3] == CTL else 0o444 if key[3] == STATUS else 0o644
+                )
+        attrs = pyfuse3.EntryAttributes()
+        attrs.st_ino = self.inodes.ino(key)
+        attrs.st_mode = mode
+        attrs.st_nlink = 2 if stat.S_ISDIR(mode) else 1
+        attrs.st_size = size
+        attrs.st_uid = self._uid
+        attrs.st_gid = self._gid
+        ns = int(mtime * 1e9)
+        attrs.st_atime_ns = attrs.st_mtime_ns = attrs.st_ctime_ns = ns
+        attrs.st_blksize = 4096
+        attrs.st_blocks = (size + 511) // 512
+        attrs.entry_timeout = TTL
+        attrs.attr_timeout = TTL
+        return attrs
+
+    @_guard
+    async def lookup(
+        self, parent_inode: int, name: bytes, ctx: pyfuse3.RequestContext
+    ) -> pyfuse3.EntryAttributes:
+        children = self._children(self.inodes.key(parent_inode))
+        child = children.get(os.fsdecode(name))
+        if child is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return self._attrs(child)
+
+    @_guard
+    async def getattr(self, inode: int, ctx: pyfuse3.RequestContext) -> pyfuse3.EntryAttributes:
+        return self._attrs(self.inodes.key(inode))
+
+    @_guard
+    async def setattr(
+        self,
+        inode: int,
+        attr: pyfuse3.EntryAttributes,
+        fields: pyfuse3.SetattrFields,
+        fh: int | None,
+        ctx: pyfuse3.RequestContext,
+    ) -> pyfuse3.EntryAttributes:
+        key = self.inodes.key(inode)
+        if fields.update_size:
+            upload = self._uploads.get(key)
+            if upload is None:
+                if key[0] is K.META_FILE and key[3] == CTL:
+                    return self._attrs(key)
+                raise pyfuse3.FUSEError(errno.EACCES)
+            del upload.data[attr.st_size :]
+            upload.data.extend(b"\0" * (attr.st_size - len(upload.data)))
+            upload.dirty = True
+        if fields.update_mode or fields.update_uid or fields.update_gid:
+            raise pyfuse3.FUSEError(errno.EPERM)
+        # Times are accepted and dropped: `cp -p` and `touch` should not fail.
+        return self._attrs(key)
+
+    @_guard
+    async def statfs(self, ctx: pyfuse3.RequestContext) -> pyfuse3.StatvfsData:
+        data = pyfuse3.StatvfsData()
+        data.f_bsize = data.f_frsize = 4096
+        data.f_blocks = data.f_bfree = data.f_bavail = 1 << 20
+        data.f_files = data.f_ffree = data.f_favail = 1 << 20
+        data.f_namemax = 255
+        return data
+
+    # Directories ----------------------------------------------------------
+
+    def _new_fh(self) -> int:
+        self._fh += 1
+        return self._fh
+
+    @_guard
+    async def opendir(self, inode: int, ctx: pyfuse3.RequestContext) -> int:
+        key = self.inodes.key(inode)
+        listing = sorted(self._children(key).items())
+        fh = self._new_fh()
+        self._dirs[fh] = listing
+        return fh
+
+    @_guard
+    async def readdir(self, fh: int, start_id: int, token: pyfuse3.ReaddirToken) -> None:
+        listing = self._dirs.get(fh, [])
+        for index in range(start_id, len(listing)):
+            name, key = listing[index]
+            try:
+                attrs = self._attrs(key)
+            except pyfuse3.FUSEError:
+                continue
+            if not pyfuse3.readdir_reply(token, os.fsencode(name), attrs, index + 1):
+                return
+
+    @_guard
+    async def releasedir(self, fh: int) -> None:
+        self._dirs.pop(fh, None)
+
+    def _new_mailbox_name(self, parent: Key, name: str) -> tuple[Account, str]:
+        if parent[0] not in (K.ACCOUNT, K.BOX):
+            raise pyfuse3.FUSEError(errno.EPERM)
+        acct = self._account(parent[1])
+        if parent[0] is K.ACCOUNT and name in (SEND_DIR, META_DIR):
+            raise pyfuse3.FUSEError(errno.EEXIST)
+        delim = next((b.delimiter for b in acct.view.mailboxes.values() if b.delimiter), "/")
+        if delim in name:
+            raise pyfuse3.FUSEError(errno.EINVAL)
+        if parent[0] is K.ACCOUNT:
+            return acct, name
+        base = self._mailbox_of(acct, parent[2]) or delim.join(parent[2])
+        return acct, f"{base}{delim}{name}"
+
+    @_guard
+    async def mkdir(
+        self, parent_inode: int, name: bytes, mode: int, ctx: pyfuse3.RequestContext
+    ) -> pyfuse3.EntryAttributes:
+        parent = self.inodes.key(parent_inode)
+        text = os.fsdecode(name)
+        if text in self._children(parent):
+            raise pyfuse3.FUSEError(errno.EEXIST)
+        acct, mailbox = self._new_mailbox_name(parent, text)
+        await acct.submit(CreateMailbox(mailbox))
+        child = self._children(parent).get(text)
+        if child is None:
+            raise pyfuse3.FUSEError(errno.EIO)
+        return self._attrs(child)
+
+    @_guard
+    async def rmdir(self, parent_inode: int, name: bytes, ctx: pyfuse3.RequestContext) -> None:
+        parent = self.inodes.key(parent_inode)
+        child = self._children(parent).get(os.fsdecode(name))
+        if child is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        if child[0] is not K.BOX:
+            raise pyfuse3.FUSEError(errno.EPERM)
+        if self._children(child):
+            raise pyfuse3.FUSEError(errno.ENOTEMPTY)
+        acct = self._account(child[1])
+        mailbox = self._mailbox_of(acct, child[2])
+        if mailbox is None:
+            raise pyfuse3.FUSEError(errno.EPERM)
+        await acct.submit(DeleteMailbox(mailbox))
+
+    # Files ----------------------------------------------------------------
+
+    @_guard
+    async def open(self, inode: int, flags: int, ctx: pyfuse3.RequestContext) -> pyfuse3.FileInfo:
+        key = self.inodes.key(inode)
+        writing = flags & (os.O_WRONLY | os.O_RDWR)
+        fh = self._new_fh()
+        match key[0]:
+            case K.MESSAGE:
+                if writing:
+                    raise pyfuse3.FUSEError(errno.EACCES)
+                acct, entry = self._message(key)
+                if isinstance(entry.source, MessageRef):
+                    data = await acct.body(entry.source)
+                    if len(data) != entry.size:
+                        self._sizes[entry.source] = len(data)
+                else:
+                    data = entry.source
+                self._handles[fh] = Handle(key, HandleKind.READ, data)
+                # The size can change at open; direct_io makes read() the truth.
+                return pyfuse3.FileInfo(fh=fh, keep_cache=True, direct_io=len(data) != entry.size)
+            case K.PENDING_SEND:
+                if writing:
+                    raise pyfuse3.FUSEError(errno.EACCES)
+                op = self._account(key[1]).view.sends.get(key[3])
+                if op is None:
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                self._handles[fh] = Handle(key, HandleKind.READ, op.stored)
+                return pyfuse3.FileInfo(fh=fh)
+            case K.UPLOAD:
+                upload = self._uploads.get(key)
+                if upload is None:
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                if flags & os.O_TRUNC:
+                    upload.data.clear()
+                    upload.dirty = True
+                self._handles[fh] = Handle(key, HandleKind.UPLOAD, upload.data, upload)
+                return pyfuse3.FileInfo(fh=fh, direct_io=True)
+            case K.META_FILE:
+                acct = self._account(key[1])
+                if key[3] == STATUS:
+                    doc = json.dumps(acct.status(), indent=2) + "\n"
+                    self._handles[fh] = Handle(key, HandleKind.READ, doc.encode())
+                elif key[3] == CTL:
+                    self._handles[fh] = Handle(key, HandleKind.CTL)
+                else:
+                    self._handles[fh] = Handle(key, HandleKind.READ, b"")
+                return pyfuse3.FileInfo(fh=fh, direct_io=True)
+            case _:
+                raise pyfuse3.FUSEError(errno.EISDIR)
+
+    @_guard
+    async def create(
+        self,
+        parent_inode: int,
+        name: bytes,
+        mode: int,
+        flags: int,
+        ctx: pyfuse3.RequestContext,
+    ) -> tuple[pyfuse3.FileInfo, pyfuse3.EntryAttributes]:
+        parent = self.inodes.key(parent_inode)
+        text = os.fsdecode(name)
+        fh = self._new_fh()
+        if parent[0] is K.META and text == PAUSED:
+            acct = self._account(parent[1])
+            await acct.set_paused(True)
+            key: Key = (K.META_FILE, parent[1], (), PAUSED)
+            self._handles[fh] = Handle(key, HandleKind.READ, b"")
+            return pyfuse3.FileInfo(fh=fh, direct_io=True), self._attrs(key)
+        if parent[0] is K.BOX:
+            acct = self._account(parent[1])
+            mailbox = self._mailbox_of(acct, parent[2])
+            if mailbox is None or not acct.view.mailboxes[mailbox].selectable:
+                raise pyfuse3.FUSEError(errno.EPERM)
+        elif parent[0] is not K.SEND:
+            raise pyfuse3.FUSEError(errno.EPERM)
+        key = self._upload_key(parent, text)
+        if text in self._children(parent) and key not in self._uploads:
+            raise pyfuse3.FUSEError(errno.EEXIST)
+        upload = self._uploads.setdefault(key, Upload())
+        self._handles[fh] = Handle(key, HandleKind.UPLOAD, upload.data, upload)
+        return pyfuse3.FileInfo(fh=fh, direct_io=True), self._attrs(key)
+
+    @_guard
+    async def read(self, fh: int, off: int, size: int) -> bytes:
+        handle = self._handles.get(fh)
+        if handle is None:
+            raise pyfuse3.FUSEError(errno.EBADF)
+        return bytes(handle.data[off : off + size])
+
+    @_guard
+    async def write(self, fh: int, off: int, buf: bytes) -> int:
+        handle = self._handles.get(fh)
+        if handle is None:
+            raise pyfuse3.FUSEError(errno.EBADF)
+        if handle.kind is HandleKind.CTL:
+            await self._control(handle.key[1], buf.decode("utf-8", "replace"))
+            return len(buf)
+        upload = handle.upload
+        if upload is None:
+            raise pyfuse3.FUSEError(errno.EBADF)
+        end = off + len(buf)
+        if len(upload.data) < off:
+            upload.data.extend(b"\0" * (off - len(upload.data)))
+        upload.data[off:end] = buf
+        upload.dirty = True
+        upload.mtime = time.time()
+        return len(buf)
+
+    @_guard
+    async def flush(self, fh: int) -> None:
+        handle = self._handles.get(fh)
+        if handle is None or handle.upload is None:
+            return
+        await self._deliver(handle.key)
+
+    @_guard
+    async def release(self, fh: int) -> None:
+        self._handles.pop(fh, None)
+
+    async def _deliver(self, key: Key) -> None:
+        """Act on an upload once: append it, or send it. Errors reach close()."""
+        upload = self._uploads.get(key)
+        if upload is None or not upload.dirty or not upload.data or _scratch(key[3]):
+            return
+        upload.dirty = False
+        acct = self._account(key[1])
+        data = bytes(upload.data)
+        if key[2] == ("\0send",):
+            out = compose(data, default_from=acct.cfg.address)
+            op: Send | Append = Send(
+                name=key[3],
+                sender=out.sender,
+                recipients=out.recipients,
+                wire=out.wire,
+                stored=out.stored,
+                subject=out.subject,
+            )
+        else:
+            mailbox = self._mailbox_of(acct, key[2])
+            if mailbox is None:
+                raise pyfuse3.FUSEError(errno.EPERM)
+            op = Append(
+                mailbox,
+                data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"),
+                frozenset({"\\Seen"}),
+            )
+        await acct.submit(op)
+        del self._uploads[key]
+
+    # Removal and renames --------------------------------------------------
+
+    @_guard
+    async def unlink(self, parent_inode: int, name: bytes, ctx: pyfuse3.RequestContext) -> None:
+        parent = self.inodes.key(parent_inode)
+        child = self._children(parent).get(os.fsdecode(name))
+        if child is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        match child[0]:
+            case K.UPLOAD:
+                del self._uploads[child]
+            case K.MESSAGE:
+                acct, entry = self._message(child)
+                if not isinstance(entry.source, MessageRef):
+                    raise pyfuse3.FUSEError(errno.EPERM)
+                mailbox = self._mailbox_of(acct, child[2])
+                trash = acct.special("\\Trash", "Trash")
+                if trash is None or mailbox == trash:
+                    await acct.submit(Expunge(entry.source))
+                else:
+                    await acct.submit(Move(entry.source, trash))
+            case K.PENDING_SEND:
+                await self._account(child[1]).cancel_send(child[3])
+            case K.META_FILE if child[3] == PAUSED:
+                await self._account(child[1]).set_paused(False)
+            case _:
+                raise pyfuse3.FUSEError(errno.EPERM)
+
+    @_guard
+    async def rename(
+        self,
+        parent_inode_old: int,
+        name_old: bytes,
+        parent_inode_new: int,
+        name_new: bytes,
+        flags: int,
+        ctx: pyfuse3.RequestContext,
+    ) -> None:
+        old_parent = self.inodes.key(parent_inode_old)
+        new_parent = self.inodes.key(parent_inode_new)
+        old_name, new_name = os.fsdecode(name_old), os.fsdecode(name_new)
+        child = self._children(old_parent).get(old_name)
+        if child is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        if child[1] != new_parent[1]:
+            raise pyfuse3.FUSEError(errno.EXDEV)
+        match child[0]:
+            case K.UPLOAD:
+                if new_parent[0] not in (K.BOX, K.SEND):
+                    raise pyfuse3.FUSEError(errno.EPERM)
+                new_key = self._upload_key(new_parent, new_name)
+                upload = self._uploads.pop(child)
+                upload.dirty = True
+                self._uploads[new_key] = upload
+                await self._deliver(new_key)
+            case K.MESSAGE:
+                if new_parent[0] is not K.BOX or new_parent[2] == child[2]:
+                    # The name is derived from UID and subject; it cannot be chosen.
+                    raise pyfuse3.FUSEError(errno.EPERM)
+                acct, entry = self._message(child)
+                dest = self._mailbox_of(acct, new_parent[2])
+                if dest is None or not isinstance(entry.source, MessageRef):
+                    raise pyfuse3.FUSEError(errno.EPERM)
+                await acct.submit(Move(entry.source, dest))
+            case K.BOX:
+                acct = self._account(child[1])
+                old = self._mailbox_of(acct, child[2])
+                if old is None:
+                    raise pyfuse3.FUSEError(errno.EPERM)
+                _, new = self._new_mailbox_name(new_parent, new_name)
+                await acct.submit(RenameMailbox(old, new))
+            case _:
+                raise pyfuse3.FUSEError(errno.EPERM)
+
+    # Extended attributes --------------------------------------------------
+
+    @_guard
+    async def listxattr(self, inode: int, ctx: pyfuse3.RequestContext) -> list[bytes]:
+        if self.inodes.key(inode)[0] is not K.MESSAGE:
+            return []
+        return [n.encode() for n in (XATTR_FLAGS, *XATTRS_RO)]
+
+    @_guard
+    async def getxattr(self, inode: int, name: bytes, ctx: pyfuse3.RequestContext) -> bytes:
+        key = self.inodes.key(inode)
+        if key[0] is not K.MESSAGE:
+            raise pyfuse3.FUSEError(pyfuse3.ENOATTR)
+        _, entry = self._message(key)
+        values = {
+            XATTR_FLAGS: " ".join(sorted(entry.flags)),
+            "user.mail.subject": entry.subject,
+            "user.mail.from": entry.sender,
+            "user.mail.uid": str(entry.source.uid) if isinstance(entry.source, MessageRef) else "",
+            "user.mail.mailbox": entry.source.mailbox
+            if isinstance(entry.source, MessageRef)
+            else "",
+        }
+        value = values.get(name.decode("utf-8", "replace"))
+        if value is None:
+            raise pyfuse3.FUSEError(pyfuse3.ENOATTR)
+        return value.encode()
+
+    @_guard
+    async def setxattr(
+        self, inode: int, name: bytes, value: bytes, ctx: pyfuse3.RequestContext
+    ) -> None:
+        key = self.inodes.key(inode)
+        if key[0] is not K.MESSAGE or name.decode() != XATTR_FLAGS:
+            raise pyfuse3.FUSEError(errno.EPERM)
+        acct, entry = self._message(key)
+        if not isinstance(entry.source, MessageRef):
+            raise pyfuse3.FUSEError(errno.EPERM)
+        flags = frozenset(value.decode().split()) - UNSETTABLE_FLAGS
+        await acct.submit(SetFlags(entry.source, flags))
+
+    @_guard
+    async def removexattr(self, inode: int, name: bytes, ctx: pyfuse3.RequestContext) -> None:
+        raise pyfuse3.FUSEError(errno.EPERM)
+
+    # Control --------------------------------------------------------------
+
+    async def _control(self, account: str, text: str) -> None:
+        acct = self._account(account)
+        for word in text.split():
+            match word:
+                case "pause":
+                    await acct.set_paused(True)
+                case "resume":
+                    await acct.set_paused(False)
+                case "commit":
+                    await acct.commit()
+                case "discard":
+                    await acct.discard()
+                case "sync":
+                    await acct.resync(set(acct.mailboxes), relist=True)
+                case _:
+                    raise pyfuse3.FUSEError(errno.EINVAL)
