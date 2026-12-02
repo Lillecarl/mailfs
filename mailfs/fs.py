@@ -472,8 +472,13 @@ class MailFs(pyfuse3.Operations):
                 else:
                     data = entry.source
                 self._handles[fh] = Handle(key, HandleKind.READ, data)
+                # A server message never changes under its name; a pending-NNNN
+                # name is reused for other bytes in a later pause, so no cache.
+                stable = isinstance(entry.source, MessageRef)
                 # The size can change at open; direct_io makes read() the truth.
-                return pyfuse3.FileInfo(fh=fh, keep_cache=True, direct_io=len(data) != entry.size)
+                return pyfuse3.FileInfo(
+                    fh=fh, keep_cache=stable, direct_io=not stable or len(data) != entry.size
+                )
             case K.PENDING_SEND:
                 if writing:
                     raise pyfuse3.FUSEError(errno.EACCES)

@@ -98,9 +98,19 @@ async def run(args: argparse.Namespace) -> int:
     if args.allow_other:
         options.add("allow_other")
 
+    async def supervise(acct: Account) -> None:
+        # Account.run supervises its own loops; this is the last line, so an
+        # account bug can never reach pyfuse3.main() through this task group.
+        try:
+            await acct.run()
+        except Exception:
+            log.exception("%s: stopped", acct.name)
+            acct.error = "stopped after an internal error; see the log"
+            acct.first_sync.set()
+
     async with anyio.create_task_group() as tg:
         for acct in accounts.values():
-            tg.start_soon(acct.run)
+            tg.start_soon(supervise, acct)
         with anyio.move_on_after(FIRST_SYNC_WAIT):
             for acct in accounts.values():
                 await acct.first_sync.wait()
@@ -113,13 +123,33 @@ async def run(args: argparse.Namespace) -> int:
                 count,
                 f" ({acct.error})" if acct.error else "",
             )
-        pyfuse3.init(fs, str(args.mountpoint), options)
+        try:
+            pyfuse3.init(fs, str(args.mountpoint), options)
+        except RuntimeError as exc:
+            log.error(
+                "cannot mount %s (%s). An unprivileged mount needs a setuid "
+                "fusermount3; on NixOS enable the mailfs NixOS module or programs.fuse",
+                args.mountpoint,
+                exc,
+            )
+            tg.cancel_scope.cancel()
+            return 1
         try:
             await pyfuse3.main()
         finally:
             pyfuse3.close(unmount=True)
             tg.cancel_scope.cancel()
     return 0
+
+
+def _only_interrupts(exc: BaseException) -> bool:
+    """True for Ctrl-C, bare or wrapped by a task group."""
+    if isinstance(exc, KeyboardInterrupt):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        _, rest = exc.split(KeyboardInterrupt)
+        return rest is None
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -133,7 +163,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         return trio.run(run, args)
-    except KeyboardInterrupt:
+    except BaseException as exc:
+        if not _only_interrupts(exc):
+            raise
         log.info("unmounted")
         return 0
 
