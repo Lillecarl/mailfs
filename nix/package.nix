@@ -3,7 +3,17 @@
   python3Packages,
   fuse3,
   makeWrapper,
+  dovecot_pigeonhole,
+  # Dry runs of Sieve scripts. Off, the closure drops Dovecot (~60 MiB).
+  withSieveTest ? true,
 }:
+
+let
+  sieveEnv = {
+    MAILFS_SIEVE_TEST = lib.getExe' dovecot_pigeonhole "sieve-test";
+    MAILFS_SIEVE_SETTINGS = "${dovecot_pigeonhole}/lib/dovecot/modules/settings/libpigeonhole_settings.so";
+  };
+in
 
 python3Packages.buildPythonApplication (finalAttrs: {
   pname = "mailfs";
@@ -39,11 +49,20 @@ python3Packages.buildPythonApplication (finalAttrs: {
     trustme
   ];
 
+  # tests/test_sievetest.py runs the real engine when these are set.
+  env = lib.optionalAttrs withSieveTest sieveEnv;
+
   # fusermount3 must be setuid for an unprivileged mount. On NixOS that is
   # /run/wrappers/bin, so the store copy goes last: --prefix would shadow
   # the wrapper and the mount fails with EPERM.
   postFixup = ''
-    wrapProgram $out/bin/mailfs --suffix PATH : ${lib.makeBinPath [ fuse3 ]}
+    wrapProgram $out/bin/mailfs --suffix PATH : ${lib.makeBinPath [ fuse3 ]} ${
+      lib.optionalString withSieveTest (
+        lib.concatStringsSep " " (
+          lib.mapAttrsToList (name: value: "--set-default ${name} ${value}") sieveEnv
+        )
+      )
+    }
   '';
 
   pythonImportsCheck = [
