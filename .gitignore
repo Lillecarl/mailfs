@@ -1,5 +1,25 @@
+# Nix
 result
 result-*
+.direnv/
+.pre-commit-config.yaml
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tool caches
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyrefly/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
