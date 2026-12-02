@@ -25,12 +25,16 @@ import anyio
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from .model import Mailbox, MessageMeta, MessageRef
+from .text import extract
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 ZSTD_LEVEL: Final = 9
+SEARCH_LIMIT: Final = 500
+# bm25 column weights: subject, sender, recipients, body.
+RANK: Final = "bm25(fts, 5.0, 3.0, 2.0, 1.0)"
 
 SCHEMA: Final = """
 create table if not exists meta (key text primary key, value text not null);
@@ -56,10 +60,26 @@ create table if not exists messages (
     primary key (mailbox, uidvalidity, uid)
 );
 create index if not exists messages_hash on messages (hash);
+"""
+
+# An explicit integer key: the FTS rows point at it, and an implicit rowid
+# may be renumbered by VACUUM, which would silently mismatch the index.
+BLOBS: Final = """
 create table if not exists blobs (
-    hash text primary key,
+    id integer primary key,
+    hash text not null unique,
     size integer not null,
     data blob not null
+);
+"""
+
+# Contentless: the text is already stored, compressed, in `blobs`.
+# contentless_delete lets garbage collection remove a row by its id.
+FTS: Final = """
+create virtual table if not exists fts using fts5(
+    subject, sender, recipients, body,
+    content = '', contentless_delete = 1,
+    tokenize = 'unicode61 remove_diacritics 2'
 );
 """
 
@@ -134,11 +154,16 @@ class Cache:
         db.execute("PRAGMA foreign_keys = ON")
         db.executescript(SCHEMA)
         row = db.execute("select value from meta where key = 'schema'").fetchone()
-        if row is None:
-            db.execute("insert into meta values ('schema', ?)", (str(SCHEMA_VERSION),))
-        elif int(row[0]) != SCHEMA_VERSION:
+        version = int(row[0]) if row else None
+        if version == 1:
+            _migrate_v1(db)
+        elif version is None:
+            with _transaction(db):
+                _ddl(db, BLOBS + FTS)
+                db.execute("insert into meta values ('schema', ?)", (str(SCHEMA_VERSION),))
+        elif version != SCHEMA_VERSION:
             db.close()
-            raise CacheError(f"{self.path}: schema {row[0]}, this mailfs knows {SCHEMA_VERSION}")
+            raise CacheError(f"{self.path}: schema {version}, this mailfs knows {SCHEMA_VERSION}")
         self._db = db
 
     async def close(self) -> None:
@@ -280,10 +305,15 @@ class Cache:
         rows = [(ref, hashlib.sha256(data).hexdigest(), data) for ref, data in bodies]
         with _transaction(db):
             for ref, digest, data in rows:
-                db.execute(
-                    "insert into blobs values (?, ?, ?) on conflict (hash) do nothing",
+                cur = db.execute(
+                    "insert into blobs (hash, size, data) values (?, ?, ?)"
+                    " on conflict (hash) do nothing",
                     (digest, len(data), zstd.compress(data, level=ZSTD_LEVEL)),
                 )
+                if cur.rowcount == 1:
+                    # A new body: indexed in the transaction that stores it,
+                    # so search never lags the cache.
+                    _index(db, cur.lastrowid, data)
                 db.execute(
                     "update messages set hash = ? where mailbox = ? and uidvalidity = ? and uid = ?",
                     (digest, ref.mailbox, ref.uidvalidity, ref.uid),
@@ -339,12 +369,36 @@ class Cache:
 
     def _gc_sync(self) -> int:
         db = self._conn()
+        orphan = "not exists (select 1 from messages where messages.hash = blobs.hash)"
         with _transaction(db):
-            cur = db.execute(
-                "delete from blobs where not exists"
-                " (select 1 from messages where messages.hash = blobs.hash)"
-            )
-            return cur.rowcount
+            db.execute(f"delete from fts where rowid in (select id from blobs where {orphan})")
+            return db.execute(f"delete from blobs where {orphan}").rowcount
+
+    async def search(self, query: str, limit: int = SEARCH_LIMIT) -> list[MessageRef]:
+        """Messages whose cached body matches `query`, best first.
+
+        `query` is FTS5 syntax (`deploy*`, `subject:invoice`, `"exact words"`).
+        One FTS5 rejects as syntax is searched again as plain words.
+        """
+        return await self._run(self._search_sync, query, limit)
+
+    def _search_sync(self, query: str, limit: int) -> list[MessageRef]:
+        db = self._conn()
+        sql = (
+            "select m.mailbox, m.uidvalidity, m.uid from fts"
+            " join blobs b on b.id = fts.rowid"
+            " join messages m on m.hash = b.hash"
+            " join mailboxes x on x.name = m.mailbox and x.uidvalidity = m.uidvalidity"
+            f" where fts match ? order by {RANK}, m.internaldate desc limit ?"
+        )
+        try:
+            rows = db.execute(sql, (query, limit)).fetchall()
+        except sqlcipher.OperationalError:
+            words = " ".join('"' + w.replace('"', '""') + '"' for w in query.split())
+            if not words:
+                return []
+            rows = db.execute(sql, (words, limit)).fetchall()
+        return [MessageRef(*row) for row in rows]
 
     async def stats(self) -> dict[str, int]:
         """Counts for .mailfs/status: shape is this program's own."""
@@ -363,6 +417,35 @@ class Cache:
             "bytes_raw": raw,
             "bytes_stored": stored,
         }
+
+
+def _index(db: sqlcipher.Connection, blob_id: int | None, raw: bytes) -> None:
+    if blob_id is None:
+        raise CacheError("a stored body has no id")
+    text = extract(raw)
+    db.execute(
+        "insert into fts (rowid, subject, sender, recipients, body) values (?, ?, ?, ?, ?)",
+        (blob_id, text.subject, text.sender, text.recipients, text.body),
+    )
+
+
+def _ddl(db: sqlcipher.Connection, script: str) -> None:
+    """Statement by statement: executescript() would COMMIT an open transaction."""
+    for statement in script.split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
+def _migrate_v1(db: sqlcipher.Connection) -> None:
+    """v1 -> v2: blobs get an explicit id, and every stored body is indexed."""
+    with _transaction(db):
+        db.execute("alter table blobs rename to blobs_v1")
+        _ddl(db, BLOBS + FTS)
+        db.execute("insert into blobs (hash, size, data) select hash, size, data from blobs_v1")
+        db.execute("drop table blobs_v1")
+        for blob_id, data in db.execute("select id, data from blobs").fetchall():
+            _index(db, blob_id, zstd.decompress(data))
+        db.execute("update meta set value = ? where key = 'schema'", (str(SCHEMA_VERSION),))
 
 
 class _transaction:
