@@ -27,5 +27,9 @@ in
     inherit mailfs;
     home-manager = inputs.home-manager;
   };
+  vmTests = import ./nix/vm-tests.nix {
+    inherit pkgs;
+    inherit (inputs) nixidae;
+  };
   formatter = pkgs.nixfmt-tree;
 }

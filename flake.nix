@@ -5,6 +5,11 @@
     nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.xz";
     # Read by nix/compat.nix, so default.nix uses this same lock.
     flake-compatish.url = "github:lillecarl/flake-compatish";
+    # vivarium, the VM test runner, lives in this monorepo.
+    nixidae = {
+      url = "github:nixidae/nixidae";
+      flake = false;
+    };
     # Only for the check that evaluates the home-manager module.
     home-manager = {
       url = "github:nix-community/home-manager";

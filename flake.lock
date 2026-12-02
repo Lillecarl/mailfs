@@ -35,6 +35,22 @@
         "type": "github"
       }
     },
+    "nixidae": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796230212,
+        "narHash": "sha256-bMwJ7YB/SJg0nhE9AzDJM4cy35sFuJmmY0G/1pVfiQ4=",
+        "owner": "nixidae",
+        "repo": "nixidae",
+        "rev": "b7462cbf3c5cf9c01f4e155f2f95e02f51a33b53",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixidae",
+        "repo": "nixidae",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796090349,
@@ -52,6 +68,7 @@
       "inputs": {
         "flake-compatish": "flake-compatish",
         "home-manager": "home-manager",
+        "nixidae": "nixidae",
         "nixpkgs": "nixpkgs"
       }
     }
