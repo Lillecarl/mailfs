@@ -119,18 +119,75 @@ smtp_host = "smtp.example.org"
 ```
 
 The account name becomes the directory name. Passwords never go in the file.
-Set exactly one password source per account:
+Set exactly one password backend per account:
 
-- `password_file`: the first line of a file, as sops-nix and agenix write them;
-- `password_command`: the first line of a shell command's output;
-- `password_env`: an environment variable.
+| Key | Reads |
+| --- | --- |
+| `password_file` | the first line of a file (sops-nix, agenix) |
+| `password_command` | the first line of a shell command's output (`pass`, `rbw`) |
+| `password_env` | an environment variable |
+| `password_credential` | a systemd credential, `$CREDENTIALS_DIRECTORY/<name>` |
+| `password_secret_service` | a Secret Service item (KeePassXC, GNOME Keyring), by attributes: `{ service = "mailfs", account = "work" }` |
+
+## Keeping the password from your other processes
+
+A secret that mailfs can read, every process running as mailfs's user can
+read too. When mailfs runs as you, so can every program you run: it can read
+the password file, or start its own mailfs with your config. No choice of
+backend changes that. Only a separate user does.
+
+The NixOS service (`services.mailfs`) runs mailfs as its own system user
+`mailfs`:
+
+- systemd reads the password as root (`passwordCredentialFile`, or an
+  encrypted `passwordCredentialEncryptedFile` from `systemd-creds encrypt`),
+  so the file can stay readable by root alone;
+- the credential and the paused-mode journal belong to `mailfs`, mode 0700;
+- the mount uses `allow_other`, and mailfs refuses every caller not in
+  `allowedUsers`.
+
+Your processes can still read mail through the mount, but they can no longer
+take the password. Gating which of your processes may read mail is
+[#3](https://github.com/Lillecarl/mailfs/issues/3).
+
+The service runs without systemd sandboxing, and that is deliberate. The mount
+must land in the host's mount namespace, and the setuid `fusermount3` rules
+out `NoNewPrivileges` and every option that implies it. The separate uid is
+the isolation.
 
 ## NixOS and home-manager
 
-The NixOS module only makes unprivileged mounts possible: it enables the
-setuid `fusermount3` (`programs.fuse`) and installs the package. Accounts
-live in the home-manager module, which writes the config and runs a systemd
-user service.
+There are two ways to deploy. They are independent, and one machine can use
+both, even for the same account.
+
+- **Single-user (home-manager):** a systemd user unit that runs as you. It
+  needs no root. Every password backend works, the Secret Service included.
+  It does not protect the password from your other processes.
+- **Admin (NixOS `services.mailfs`):** a system unit running as `mailfs`,
+  with the isolation above. It is set up by whoever manages the system.
+
+The single-user mode needs only a setuid `fusermount3`. On NixOS,
+`programs.mailfs.enable` (or `programs.fuse.enable`) provides it. Other
+distributions ship one in `/usr/bin`; set the home-manager option
+`services.mailfs.fusermount` to it.
+
+The admin setup:
+
+```nix
+services.mailfs = {
+  enable = true;
+  allowedUsers = [ "alice" ];
+  # mountPoint = "/run/mailfs";             # link it from ~ if you like
+  accounts.work = {
+    user = "me@example.org";
+    imap.host = "imap.example.org";
+    smtp.host = "smtp.example.org";
+    passwordCredentialFile = config.sops.secrets."mail/work".path;  # root-only
+  };
+};
+```
+
+The home-manager setup:
 
 ```nix
 # NixOS
@@ -153,9 +210,12 @@ services.mailfs = {
 };
 ```
 
-`passwordFile` is a string on purpose. A Nix path would copy the secret into
-the world-readable store. Set either `passwordFile` or `passwordCommand`; the
-module asserts exactly one.
+Every password option is a string on purpose. A Nix path would copy the
+secret into the world-readable store. Both modules take `passwordFile`,
+`passwordCommand`, `passwordCredentialFile` and
+`passwordCredentialEncryptedFile`, and assert that exactly one is set.
+`passwordSecretService` (an attribute set) is home-manager only, because a
+system service has no session bus.
 
 The service clears a stale mount before it starts and after it stops.
 `systemctl --user stop mailfs` unmounts cleanly, because mailfs handles
@@ -176,6 +236,18 @@ $ fusermount3 -u ~/mail
   paused-mode view and the journal;
 - ruff and nixfmt;
 - evaluation checks of both modules.
+
+`nix build --file . vmTests.isolation` boots a
+[vivarium](https://github.com/nixidae/nixidae/tree/main/vivarium) guest. It
+runs Dovecot and the NixOS service and proves the isolation above:
+
+- an allowed user reads mail delivered after mount;
+- another user is refused;
+- the allowed user cannot read the credential, its root-only source, the
+  journal or mailfs's environment.
+
+`nix run --file . vmTests.isolation.driverDebug -- --out DIR` runs it by
+hand, pausing at the first failure.
 
 An unprivileged mount needs a setuid `fusermount3`. The NixOS module provides
 it. Without it, mailfs exits with a one-line error naming it. A user and mount
