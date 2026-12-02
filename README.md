@@ -103,6 +103,32 @@ That watch connection deliberately selects nothing. On Migadu, IDLE and NOTIFY
 on a *selected* mailbox pushed nothing for it within 14 s. A server without
 NOTIFY falls back to IDLE on INBOX, and push then covers INBOX only.
 
+## Cache
+
+Each account keeps a local copy in `<state>/<account>/cache.db`, an
+SQLCipher-encrypted SQLite database:
+
+- **Sync state:** each mailbox's UIDVALIDITY and HIGHESTMODSEQ, and every
+  message's metadata. A restart lists everything at once, offline too. It then
+  catches up with one `QRESYNC` SELECT per mailbox, so the server sends only
+  what vanished or changed since the stored modseq.
+- **Bodies:** stored by sha256 and zstd-compressed, so one message in two
+  mailboxes is stored once. With `cache = "full"` (the default) they are
+  prefetched in the background, 25 per FETCH, after every change. With
+  `cache = "metadata"` they are fetched when first opened. A message moved
+  through mailfs keeps its stored body: COPYUID names its new UID.
+- **Freshness:** NOTIFY and QRESYNC keep it current, exactly as without the
+  cache. The cache changes where answers come from, not when they change.
+
+The key comes from a `cache_key_*` backend, the same kinds as `password_*`.
+Without one, mailfs generates a random key in `<state>/<account>/cache.key`
+(mode 0600). That protects a copied or backed-up database. It does not protect
+the cache from processes running as mailfs's own user; the NixOS service's
+separate user does that, as for the password.
+
+`cache = "off"` keeps only an in-memory cache of recently opened bodies.
+`.mailfs/status` reports the cache's message, body and byte counts.
+
 ## Config
 
 `~/.config/mailfs/config.toml`:
@@ -116,6 +142,8 @@ smtp_host = "smtp.example.org"
 # from = "Me <me@example.org>"   default: user
 # imap_port = 993, imap_tls = "tls"        tls | starttls | plain
 # smtp_port = 587, smtp_tls = "starttls"
+# cache = "full"                           full | metadata | off
+# cache_key_credential = "work-cache-key"  any password_* kind, as cache_key_*
 ```
 
 The account name becomes the directory name. Passwords never go in the file.
@@ -239,12 +267,16 @@ $ fusermount3 -u ~/mail
 
 `nix build --file . vmTests.isolation` boots a
 [vivarium](https://github.com/nixidae/nixidae/tree/main/vivarium) guest. It
-runs Dovecot and the NixOS service and proves the isolation above:
+runs Dovecot and the NixOS service. Its phases prove:
 
-- an allowed user reads mail delivered after mount;
-- another user is refused;
-- the allowed user cannot read the credential, its root-only source, the
-  journal or mailfs's environment.
+- **isolation:** an allowed user reads mail delivered after mount, another
+  user is refused, and the allowed user cannot read the credential, its
+  root-only source, the journal or mailfs's environment;
+- **offline:** with Dovecot stopped and mailfs restarted, that mail is still
+  listed and readable from the cache, and neither subject nor body appears
+  in the clear on disk;
+- **crash:** after a SIGKILL, the unit clears the dead mount and the restart
+  serves again.
 
 `nix run --file . vmTests.isolation.driverDebug -- --out DIR` runs it by
 hand, pausing at the first failure.
