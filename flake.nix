@@ -5,6 +5,11 @@
     nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.xz";
     # Read by nix/compat.nix, so default.nix uses this same lock.
     flake-compatish.url = "github:lillecarl/flake-compatish";
+    # Only for the check that evaluates the home-manager module.
+    home-manager = {
+      url = "github:nix-community/home-manager";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   # A wrapper. Every output is an attribute of default.nix.
@@ -28,5 +33,9 @@
       });
       checks = forAllSystems (p: p.checks);
       formatter = forAllSystems (p: p.formatter);
+
+      overlays.default = import ./nix/overlay.nix;
+      nixosModules.default = ./nix/nixos-module.nix;
+      homeModules.default = ./nix/hm-module.nix;
     };
 }
