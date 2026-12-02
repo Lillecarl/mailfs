@@ -148,7 +148,7 @@ in
           StateDirectory = "mailfs";
           StateDirectoryMode = "0700";
           UMask = "0077";
-          ExecStartPre = "-${fusermount} -uqz${lib.escapeShellArg cfg.mountPoint}";
+          ExecStartPre = "-${fusermount} -u -q -z -- ${lib.escapeShellArg cfg.mountPoint}";
           ExecStart = lib.escapeShellArgs (
             [
               (lib.getExe cfg.package)
@@ -164,7 +164,7 @@ in
             ++ lib.optional cfg.paused "--paused"
             ++ [ cfg.mountPoint ]
           );
-          ExecStopPost = "-${fusermount} -uqz${lib.escapeShellArg cfg.mountPoint}";
+          ExecStopPost = "-${fusermount} -u -q -z -- ${lib.escapeShellArg cfg.mountPoint}";
           Restart = "on-failure";
           RestartSec = 10;
         };

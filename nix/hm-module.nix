@@ -100,7 +100,7 @@ in
       Service = accounts.credentials cfg.accounts // {
         ExecStartPre = [
           # A mount left by a crash makes the mountpoint unusable; clear it first.
-          "-${cfg.fusermount} -uqz${lib.escapeShellArg cfg.mountPoint}"
+          "-${cfg.fusermount} -u -q -z -- ${lib.escapeShellArg cfg.mountPoint}"
           "${lib.getExe' pkgs.coreutils "mkdir"} -p ${lib.escapeShellArg cfg.mountPoint}"
         ];
         ExecStart = lib.escapeShellArgs (
@@ -112,7 +112,7 @@ in
           ++ lib.optional cfg.paused "--paused"
           ++ [ cfg.mountPoint ]
         );
-        ExecStopPost = "-${cfg.fusermount} -uqz${lib.escapeShellArg cfg.mountPoint}";
+        ExecStopPost = "-${cfg.fusermount} -u -q -z -- ${lib.escapeShellArg cfg.mountPoint}";
         Restart = "on-failure";
         RestartSec = 10;
         # The setuid fusermount3 first, then what a passwordCommand may call.
