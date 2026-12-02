@@ -13,6 +13,7 @@ import logging
 import os
 import pwd
 import signal
+import socket
 import sys
 from pathlib import Path
 from typing import Final
@@ -172,12 +173,30 @@ async def run(args: argparse.Namespace) -> int:
             tg.cancel_scope.cancel()
             return 1
         tg.start_soon(_terminate_on_sigterm)
+        # Mounted: a Type=notify unit's start returns only now, so whatever
+        # waits on it finds the accounts' directories in place.
+        _notify_systemd(b"READY=1")
         try:
             await pyfuse3.main()
         finally:
+            _notify_systemd(b"STOPPING=1")
             pyfuse3.close(unmount=True)
             tg.cancel_scope.cancel()
     return 0
+
+
+def _notify_systemd(message: bytes) -> None:
+    """sd_notify(3) by hand: one datagram to $NOTIFY_SOCKET, if systemd set one."""
+    target = os.environ.get("NOTIFY_SOCKET")
+    if not target:
+        return
+    # An address starting with "@" is in the abstract namespace.
+    address = "\0" + target[1:] if target.startswith("@") else target
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as sock:
+            sock.sendto(message, address)
+    except OSError as exc:
+        log.warning("could not notify systemd (%s): %s", message.decode(), exc)
 
 
 async def _terminate_on_sigterm() -> None:

@@ -113,6 +113,9 @@ in
           ++ [ cfg.mountPoint ]
         );
         ExecStopPost = "-${cfg.fusermount} -u -q -z -- ${lib.escapeShellArg cfg.mountPoint}";
+        # mailfs says READY=1 once mounted, so start returns with the mount up.
+        Type = "notify";
+        NotifyAccess = "main";
         Restart = "on-failure";
         RestartSec = 10;
         # The setuid fusermount3 first, then what a passwordCommand may call.

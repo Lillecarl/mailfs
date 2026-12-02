@@ -23,6 +23,9 @@ async def test(vms: Machines) -> None:
     vm = vms.machine
     await vm.succeed("systemctl stop dovecot.service")
     await vm.succeed("systemctl start mailfs.service")
+    # Type=notify: start returns only once mailfs has mounted, so the mount
+    # is there at once, with no wait. Type=simple races this.
+    await vm.succeed("grep -q ' /run/mailfs fuse ' /proc/mounts")
 
     found = await vm.wait_until_succeeds(
         as_user("alice", f"ls {MOUNT}/INBOX | grep vm-isolation-probe"), timeout=60
