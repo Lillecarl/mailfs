@@ -3,6 +3,8 @@
     <mount>/<account>/<mailbox>/.../000042_Subject.eml   one message, read-only
     <mount>/<account>/send/                              drafts; rename one to NAME.final to send
     <mount>/<account>/send/TEMPLATE.eml                  read-only: a message to copy
+    <mount>/<account>/.sieve/NAME.sieve                  a Sieve script; saving stores it
+    <mount>/<account>/.sieve/active                      the active script's name; write to switch
     <mount>/<account>/.mailfs/status                     JSON: connection, pause, pending ops
     <mount>/<account>/.mailfs/ctl                        write: pause resume commit discard sync
     <mount>/<account>/.mailfs/paused                     exists while paused; touch / rm
@@ -37,18 +39,23 @@ import pyfuse3
 
 from .account import REMOTE_ERRORS, StaleRef
 from .compose import ComposeError, compose, template
+from .managesieve import Code, SieveError
 from .model import (
+    ActivateScript,
     Append,
     CreateMailbox,
     DeleteMailbox,
+    DeleteScript,
     Entry,
     Expunge,
     MessageRef,
     Move,
     RenameMailbox,
+    RenameScript,
     Send,
     SetFlags,
 )
+from .sievetest import plan
 
 if TYPE_CHECKING:
     from .account import Account
@@ -62,6 +69,17 @@ SEND_DIR: Final = "send"
 SEND_PATH: Final = ("\0send",)
 TEMPLATE: Final = "TEMPLATE.eml"
 FINAL: Final = ".final"
+SIEVE_DIR: Final = ".sieve"
+SIEVE_PATH: Final = ("\0sieve",)
+SCRIPT_EXT: Final = ".sieve"
+ACTIVE: Final = "active"
+TRY_DIR: Final = "try"
+SIEVE_ERRNO: Final[dict[str, int]] = {
+    Code.ACTIVE: errno.EBUSY,
+    Code.NONEXISTENT: errno.ENOENT,
+    Code.ALREADYEXISTS: errno.EEXIST,
+    Code.QUOTA: errno.EDQUOT,
+}
 META_DIR: Final = ".mailfs"
 SEARCH_DIR: Final = ".search"
 # How long one query's results answer lookups before the index is asked again.
@@ -90,6 +108,16 @@ class K(Enum):
     SEND = "send"
     PENDING_SEND = "pending-send"
     TEMPLATE = "template"
+    SIEVE = "sieve"
+    SCRIPT = "script"
+    """<account>/.sieve/NAME.sieve, name = the script's name."""
+    SIEVE_ACTIVE = "sieve-active"
+    TRIES = "tries"
+    """<account>/.sieve/try/: one directory per script."""
+    TRY = "try"
+    """<account>/.sieve/try/<script>/, path = (script,)."""
+    TRY_BOX = "try-box"
+    """A report: the script run on one mailbox, name = the mailbox's path joined by "+"."""
     UPLOAD = "upload"
     SEARCHES = "searches"
     """<account>/.search/: one directory per query looked up."""
@@ -119,6 +147,16 @@ class InodeTable:
         self._by_ino[ino] = key
         return ino
 
+    def rekey(self, old: Key, new: Key) -> None:
+        """After a rename: the kernel keeps the inode under its new name, so
+        the inode must find the new key. Any inode `new` had is the replaced
+        file's; it resolves to `new` too, which the kernel no longer asks."""
+        ino = self._by_key.pop(old, None)
+        if ino is None:
+            return
+        self._by_key[new] = ino
+        self._by_ino[ino] = new
+
     def key(self, ino: int) -> Key:
         found = self._by_ino.get(ino)
         if found is None:
@@ -131,6 +169,16 @@ class Upload:
     data: bytearray = field(default_factory=bytearray)
     mtime: float = field(default_factory=time.time)
     dirty: bool = False
+    """Changed since it was last acted on."""
+    edited: bool = False
+    """Ever written to or truncated. A refused save is clean but edited."""
+    stored: bool = False
+    """Its last content reached the server (or the journal, when paused)."""
+
+    def change(self) -> None:
+        self.dirty = self.edited = True
+        self.stored = False
+        self.mtime = time.time()
 
 
 class HandleKind(Enum):
@@ -166,6 +214,11 @@ def _guard[**P, R](
         except StaleRef as exc:
             log.info("%s: %s", fn.__name__, exc)
             raise pyfuse3.FUSEError(errno.ENOENT) from exc
+        except SieveError as exc:
+            log.warning("%s: %s", fn.__name__, exc)
+            known = SIEVE_ERRNO.get(exc.code)
+            refused = exc.command in ("PUTSCRIPT", "CHECKSCRIPT", "save")
+            raise pyfuse3.FUSEError(known or (errno.EBADMSG if refused else errno.EIO)) from exc
         except ComposeError as exc:
             log.warning("%s: %s", fn.__name__, exc)
             # Not EINVAL: mv reports that from rename(2) as "cannot move to
@@ -201,6 +254,25 @@ def _scratch(name: str) -> bool:
 
 def _final(name: str) -> bool:
     return name.endswith(FINAL) and not _scratch(name)
+
+
+def _script_name(name: str) -> str | None:
+    """The script a file name in .sieve/ stands for, if it stands for one."""
+    if _scratch(name) or not name.endswith(SCRIPT_EXT) or name == SCRIPT_EXT:
+        return None
+    return name.removesuffix(SCRIPT_EXT)
+
+
+def _sieve_key(account: str, name: str) -> Key:
+    """The key of what a file name in .sieve/ stands for: a script, or `active`."""
+    script = _script_name(name)
+    if script is not None:
+        return (K.SCRIPT, account, (), script)
+    return (K.SIEVE_ACTIVE, account, (), ACTIVE)
+
+
+def _active_text(name: str) -> bytes:
+    return f"{name}\n".encode() if name else b""
 
 
 class MailFs(pyfuse3.Operations):
@@ -317,7 +389,7 @@ class MailFs(pyfuse3.Operations):
                     if len(p) == depth + 1 and p[:depth] == path:
                         out[p[-1]] = (K.BOX, account, p, "")
                 if kind is K.ACCOUNT:
-                    for special in (SEND_DIR, META_DIR, SEARCH_DIR):
+                    for special in (SEND_DIR, META_DIR, SEARCH_DIR, SIEVE_DIR):
                         if special in out:
                             log.warning(
                                 "%s: mailbox %r is hidden by %s/",
@@ -329,6 +401,8 @@ class MailFs(pyfuse3.Operations):
                     out[META_DIR] = (K.META, account, (), "")
                     if acct.cache is not None:
                         out[SEARCH_DIR] = (K.SEARCHES, account, (), "")
+                    if acct.cfg.sieve is not None:
+                        out[SIEVE_DIR] = (K.SIEVE, account, (), "")
                 else:
                     mailbox = tree.get(path)
                     box = acct.view.mailboxes.get(mailbox) if mailbox else None
@@ -340,6 +414,19 @@ class MailFs(pyfuse3.Operations):
                 for name in acct.view.sends:
                     out[name] = (K.PENDING_SEND, account, (), name)
                 out[TEMPLATE] = (K.TEMPLATE, account, (), TEMPLATE)
+            case K.SIEVE:
+                acct = self._account(account)
+                for name in acct.view.scripts:
+                    out[name + SCRIPT_EXT] = (K.SCRIPT, account, (), name)
+                out[ACTIVE] = (K.SIEVE_ACTIVE, account, (), ACTIVE)
+                if acct.sieve_tester is not None:
+                    out[TRY_DIR] = (K.TRIES, account, (), "")
+            case K.TRIES:
+                for name in self._account(account).view.scripts:
+                    out[name] = (K.TRY, account, (name,), "")
+            case K.TRY:
+                for name in self._try_boxes(self._account(account)):
+                    out[name] = (K.TRY_BOX, account, path, name)
             case K.SEARCHES:
                 for query in self._recent.get(account, []):
                     out[query] = (K.SEARCH, account, (query,), "")
@@ -355,7 +442,9 @@ class MailFs(pyfuse3.Operations):
                     out[PAUSED] = (K.META_FILE, account, (), PAUSED)
             case _:
                 raise pyfuse3.FUSEError(errno.ENOTDIR)
-        if kind in (K.BOX, K.SEND):
+        if kind in (K.BOX, K.SEND, K.SIEVE):
+            # An upload over a script's name is an edit not yet stored: it
+            # shows in the script's place.
             for up_key in self._uploads:
                 parent = self._upload_parent(up_key)
                 if parent == key:
@@ -363,14 +452,69 @@ class MailFs(pyfuse3.Operations):
         return out
 
     @staticmethod
+    def _try_boxes(acct: Account) -> dict[str, tuple[str, tuple[str, ...]]]:
+        """Report file name -> (mailbox, its directory path), selectable ones only."""
+        view = acct.view
+        return {
+            "+".join(path): (mailbox, path)
+            for path, mailbox in _tree(view).items()
+            if mailbox is not None and view.mailboxes[mailbox].selectable
+        }
+
+    def _mailbox_named(self, acct: Account, name: str) -> str:
+        """A mailbox as `ctl` names it: its IMAP name, or its report file name."""
+        if name in acct.view.mailboxes:
+            return name
+        found = self._try_boxes(acct).get(name)
+        if found is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return found[0]
+
+    async def _report(self, acct: Account, script: str, name: str) -> bytes:
+        mailbox, path = self._try_boxes(acct).get(name) or (None, ())
+        if mailbox is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        lines = []
+        for entry, outcome in await acct.dry_run(script, mailbox):
+            verdict = (
+                f"error: {outcome.error}"
+                if outcome.error is not None
+                else plan(outcome, mailbox).describe()
+            )
+            lines.append(f"{'/'.join((*path, entry.name))}\t{verdict}\n")
+        return "".join(lines).encode()
+
+    def _stand_in(self, key: Key, *, create: bool = True) -> tuple[Key, Upload]:
+        """The edit of a script or of `active`: a copy that stands in for the
+        file until a close stores it. Without `create`, the stored text when
+        no edit is open."""
+        view = self._account(key[1]).view
+        if key[0] is K.SCRIPT:
+            current = view.scripts.get(key[3])
+            if current is None:
+                raise pyfuse3.FUSEError(errno.ENOENT)
+            name = key[3] + SCRIPT_EXT
+        else:
+            current, name = _active_text(view.active_script), ACTIVE
+        up_key: Key = (K.UPLOAD, key[1], SIEVE_PATH, name)
+        upload = self._uploads.get(up_key)
+        if upload is None:
+            upload = Upload(bytearray(current))
+            if create:
+                self._uploads[up_key] = upload
+        return up_key, upload
+
+    @staticmethod
     def _upload_key(parent: Key, name: str) -> Key:
-        path = SEND_PATH if parent[0] is K.SEND else parent[2]
+        path = {K.SEND: SEND_PATH, K.SIEVE: SIEVE_PATH}.get(parent[0], parent[2])
         return (K.UPLOAD, parent[1], path, name)
 
     @staticmethod
     def _upload_parent(key: Key) -> Key:
         if key[2] == SEND_PATH:
             return (K.SEND, key[1], (), "")
+        if key[2] == SIEVE_PATH:
+            return (K.SIEVE, key[1], (), "")
         return (K.BOX, key[1], key[2], "")
 
     # Attributes -----------------------------------------------------------
@@ -385,8 +529,19 @@ class MailFs(pyfuse3.Operations):
                 if kind is K.BOX:
                     self._mailbox_of(self._account(key[1]), key[2])
                 mode = stat.S_IFDIR | 0o755
-            case K.SEND:
+            case K.SEND | K.SIEVE:
                 mode = stat.S_IFDIR | 0o755
+            case K.SCRIPT | K.SIEVE_ACTIVE:
+                mode = stat.S_IFREG | 0o644
+                size = len(self._stand_in(key, create=False)[1].data)
+            case K.TRIES | K.TRY | K.TRY_BOX:
+                acct = self._account(key[1])
+                if kind is not K.TRIES and key[2][0] not in acct.view.scripts:
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                if kind is K.TRY_BOX and key[3] not in self._try_boxes(acct):
+                    raise pyfuse3.FUSEError(errno.ENOENT)
+                # A report's size is known only once it has run: read() says.
+                mode = stat.S_IFREG | 0o444 if kind is K.TRY_BOX else stat.S_IFDIR | 0o555
             case K.SEARCHES | K.SEARCH:
                 mode = stat.S_IFDIR | 0o555
             case K.HIT:
@@ -479,15 +634,21 @@ class MailFs(pyfuse3.Operations):
     ) -> pyfuse3.EntryAttributes:
         key = self.inodes.key(inode)
         if fields.update_size:
-            upload = self._uploads.get(key)
+            # The kernel truncates an existing file with a setattr before the
+            # open (no atomic O_TRUNC), so a script's stand-in starts here too.
+            stand_in = key[0] in (K.SCRIPT, K.SIEVE_ACTIVE)
+            upload = self._stand_in(key)[1] if stand_in else self._uploads.get(key)
             if upload is None:
                 if key[0] is K.META_FILE and key[3] == CTL:
                     return self._attrs(key)
                 raise pyfuse3.FUSEError(errno.EACCES)
             del upload.data[attr.st_size :]
             upload.data.extend(b"\0" * (attr.st_size - len(upload.data)))
-            upload.dirty = True
-        if fields.update_mode or fields.update_uid or fields.update_gid:
+            upload.change()
+        # A file being written takes a mode or owner and drops it, as it does
+        # times: sed -i and editors copy the original's onto their temporary.
+        writable = key[0] in (K.UPLOAD, K.SCRIPT, K.SIEVE_ACTIVE)
+        if (fields.update_mode or fields.update_uid or fields.update_gid) and not writable:
             raise pyfuse3.FUSEError(errno.EPERM)
         # Times are accepted and dropped: `cp -p` and `touch` should not fail.
         return self._attrs(key)
@@ -537,7 +698,7 @@ class MailFs(pyfuse3.Operations):
         if parent[0] not in (K.ACCOUNT, K.BOX):
             raise pyfuse3.FUSEError(errno.EPERM)
         acct = self._account(parent[1])
-        if parent[0] is K.ACCOUNT and name in (SEND_DIR, META_DIR):
+        if parent[0] is K.ACCOUNT and name in (SEND_DIR, META_DIR, SEARCH_DIR, SIEVE_DIR):
             raise pyfuse3.FUSEError(errno.EEXIST)
         delim = next((b.delimiter for b in acct.view.mailboxes.values() if b.delimiter), "/")
         if delim in name:
@@ -627,13 +788,30 @@ class MailFs(pyfuse3.Operations):
                 data = template(self._account(key[1]).cfg.address)
                 self._handles[fh] = Handle(key, HandleKind.READ, data)
                 return pyfuse3.FileInfo(fh=fh)
+            case K.TRY_BOX:
+                if writing:
+                    raise pyfuse3.FUSEError(errno.EACCES)
+                report = await self._report(self._account(key[1]), key[2][0], key[3])
+                self._handles[fh] = Handle(key, HandleKind.READ, report)
+                return pyfuse3.FileInfo(fh=fh, direct_io=True)
+            case K.SCRIPT | K.SIEVE_ACTIVE:
+                if not writing:
+                    shown = self._stand_in(key, create=False)[1].data
+                    self._handles[fh] = Handle(key, HandleKind.READ, bytes(shown))
+                    return pyfuse3.FileInfo(fh=fh, direct_io=True)
+                up_key, upload = self._stand_in(key)
+                if flags & os.O_TRUNC:
+                    upload.data.clear()
+                    upload.change()
+                self._handles[fh] = Handle(up_key, HandleKind.UPLOAD, upload.data, upload)
+                return pyfuse3.FileInfo(fh=fh, direct_io=True)
             case K.UPLOAD:
                 upload = self._uploads.get(key)
                 if upload is None:
                     raise pyfuse3.FUSEError(errno.ENOENT)
                 if flags & os.O_TRUNC:
                     upload.data.clear()
-                    upload.dirty = True
+                    upload.change()
                 self._handles[fh] = Handle(key, HandleKind.UPLOAD, upload.data, upload)
                 return pyfuse3.FileInfo(fh=fh, direct_io=True)
             case K.META_FILE:
@@ -672,7 +850,7 @@ class MailFs(pyfuse3.Operations):
             mailbox = self._mailbox_of(acct, parent[2])
             if mailbox is None or not acct.view.mailboxes[mailbox].selectable:
                 raise pyfuse3.FUSEError(errno.EPERM)
-        elif parent[0] is not K.SEND:
+        elif parent[0] not in (K.SEND, K.SIEVE):
             raise pyfuse3.FUSEError(errno.EPERM)
         key = self._upload_key(parent, text)
         if text in self._children(parent) and key not in self._uploads:
@@ -703,8 +881,7 @@ class MailFs(pyfuse3.Operations):
         if len(upload.data) < off:
             upload.data.extend(b"\0" * (off - len(upload.data)))
         upload.data[off:end] = buf
-        upload.dirty = True
-        upload.mtime = time.time()
+        upload.change()
         return len(buf)
 
     @_guard
@@ -713,14 +890,73 @@ class MailFs(pyfuse3.Operations):
         if handle is None or handle.upload is None:
             return
         key = handle.key
-        if key[2] == SEND_PATH and not _final(key[3]):
+        if key[2] == SIEVE_PATH:
+            await self._store_sieve_file(key)
+        elif key[2] == SEND_PATH and not _final(key[3]):
             await self._save_draft(key)
         else:
             await self._deliver(key)
 
     @_guard
     async def release(self, fh: int) -> None:
-        self._handles.pop(fh, None)
+        handle = self._handles.pop(fh, None)
+        if handle is None or handle.upload is None or handle.key[2] != SIEVE_PATH:
+            return
+        upload, key = handle.upload, handle.key
+        name = key[3]
+        if _script_name(name) is None and name != ACTIVE:
+            return
+        if any(h.upload is upload for h in self._handles.values()):
+            return
+        if self._uploads.get(key) is not upload:
+            return
+        # The last close. Empty content waited for it (see _store_sieve_file);
+        # an error here reaches only the status file, as release() has no caller.
+        if upload.dirty:
+            upload.dirty = False
+            try:
+                await self._apply_sieve_file(key[1], name, bytes(upload.data))
+            except (SieveError, pyfuse3.FUSEError, *REMOTE_ERRORS) as exc:
+                log.warning("release: %s: %s", name, exc)
+                return
+            upload.stored = True
+        # Stored, or opened and never written: the file shows the server's copy
+        # again. A refused edit stays, for the user to fix or rm.
+        if upload.stored or not upload.edited:
+            del self._uploads[key]
+            # The kernel keeps this inode under the name: it is the script now.
+            self.inodes.rekey(key, _sieve_key(key[1], name))
+
+    async def _store_sieve_file(self, key: Key) -> None:
+        """A closed file in .sieve/: a script is stored, `active` switches the
+        active script, any other name is a local scratch file.
+
+        Not while it is empty: a flush comes on every close of a duplicate
+        too, and a shell's `>` truncates, duplicates and closes the original
+        before it writes a byte. Storing then would deactivate every script
+        on `echo name > active`. Empty content waits for the last close."""
+        upload = self._uploads.get(key)
+        name = key[3]
+        script = _script_name(name)
+        if upload is None or (script is None and name != ACTIVE) or not upload.dirty:
+            return
+        if not upload.data:
+            return
+        upload.dirty = False
+        await self._apply_sieve_file(key[1], name, bytes(upload.data))
+        upload.stored = True
+
+    async def _apply_sieve_file(self, account: str, name: str, data: bytes) -> None:
+        acct = self._account(account)
+        script = _script_name(name)
+        if script is not None:
+            await acct.save_script(script, data)
+            return
+        target = data.decode("utf-8", "replace").strip().removesuffix(SCRIPT_EXT)
+        if target and target not in acct.view.scripts:
+            acct.sieve_error = f"{ACTIVE}: no script named {target!r}"
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        await acct.submit(ActivateScript(target))
 
     async def _save_draft(self, key: Key) -> None:
         upload = self._uploads.get(key)
@@ -800,6 +1036,11 @@ class MailFs(pyfuse3.Operations):
                     await acct.submit(Move(entry.source, trash))
             case K.PENDING_SEND:
                 await self._account(child[1]).cancel_send(child[3])
+            case K.SCRIPT:
+                # The server refuses the active script (EBUSY): deactivate first.
+                await self._account(child[1]).submit(DeleteScript(child[3]))
+            case K.SIEVE_ACTIVE:
+                await self._account(child[1]).submit(ActivateScript(""))
             case K.META_FILE if child[3] == PAUSED:
                 await self._account(child[1]).set_paused(False)
             case _:
@@ -824,8 +1065,36 @@ class MailFs(pyfuse3.Operations):
         if child[1] != new_parent[1]:
             raise pyfuse3.FUSEError(errno.EXDEV)
         match child[0]:
+            case K.UPLOAD if child[2] == SIEVE_PATH:
+                if new_parent[0] is not K.SIEVE:
+                    raise pyfuse3.FUSEError(errno.EPERM)
+                upload = self._uploads[child]
+                new_key = self._upload_key(new_parent, new_name)
+                script = _script_name(new_name)
+                if script is None and new_name != ACTIVE:
+                    del self._uploads[child]
+                    self._uploads[new_key] = upload
+                    self.inodes.rekey(child, new_key)
+                    return
+                # An editor's write-then-rename save: store what it wrote. It
+                # replaces any edit of the target still open.
+                await self._apply_sieve_file(child[1], new_name, bytes(upload.data))
+                del self._uploads[child]
+                self._uploads.pop(new_key, None)
+                self.inodes.rekey(child, _sieve_key(child[1], new_name))
             case K.UPLOAD:
                 await self._rename_upload(child, new_parent, new_name)
+            case K.SCRIPT:
+                new = _script_name(new_name)
+                if new_parent[0] is not K.SIEVE or new is None:
+                    # A rename to another kind of name would move the active
+                    # flag along with the script to what is likely a backup.
+                    raise pyfuse3.FUSEError(errno.EPERM)
+                acct = self._account(child[1])
+                if new in acct.view.scripts:
+                    raise pyfuse3.FUSEError(errno.EEXIST)
+                await acct.submit(RenameScript(child[3], new))
+                self.inodes.rekey(child, (K.SCRIPT, child[1], (), new))
             case K.MESSAGE:
                 if new_parent[0] is not K.BOX or new_parent[2] == child[2]:
                     # The name is derived from UID and subject; it cannot be chosen.
@@ -859,6 +1128,7 @@ class MailFs(pyfuse3.Operations):
             new_key = self._upload_key(new_parent, new_name)
             del self._uploads[child]
             self._uploads[new_key] = upload
+            self.inodes.rekey(child, new_key)
             upload.dirty = True
             if to_send:
                 await self._save_draft(new_key)
@@ -926,7 +1196,19 @@ class MailFs(pyfuse3.Operations):
 
     async def _control(self, account: str, text: str) -> None:
         acct = self._account(account)
-        for word in text.split():
+        for line in text.splitlines():
+            if line.split()[:1] == ["apply"]:
+                # apply SCRIPT MAILBOX: the mailbox name may hold spaces.
+                parts = line.split(maxsplit=2)
+                if len(parts) != 3:
+                    raise pyfuse3.FUSEError(errno.EINVAL)
+                script = parts[1].removesuffix(SCRIPT_EXT)
+                await acct.apply_script(script, self._mailbox_named(acct, parts[2].strip()))
+            else:
+                await self._control_words(acct, line)
+
+    async def _control_words(self, acct: Account, line: str) -> None:
+        for word in line.split():
             match word:
                 case "pause":
                     await acct.set_paused(True)
@@ -938,5 +1220,7 @@ class MailFs(pyfuse3.Operations):
                     await acct.discard()
                 case "sync":
                     await acct.resync(set(acct.mailboxes), relist=True)
+                    if acct.cfg.sieve is not None:
+                        await acct.refresh_scripts()
                 case _:
                     raise pyfuse3.FUSEError(errno.EINVAL)

@@ -21,7 +21,10 @@ One mount serves every account in the config.
 | `<account>/send/` | Drafts. Rename one to `NAME.final` to send it. |
 | `<account>/send/TEMPLATE.eml` | Read-only: a message with every header, to copy. |
 | `<account>/.mailfs/status` | JSON: connection, push, pause state, pending operations, errors. |
-| `<account>/.mailfs/ctl` | Write `pause`, `resume`, `commit`, `discard` or `sync`. |
+| `<account>/.sieve/NAME.sieve` | A Sieve filter script, with `sieve = true`. Saving stores it. |
+| `<account>/.sieve/active` | The name of the script the server runs. Write it to switch. |
+| `<account>/.sieve/try/NAME/MAILBOX` | Read-only: what NAME would do to each message in MAILBOX. |
+| `<account>/.mailfs/ctl` | Write `pause`, `resume`, `commit`, `discard`, `sync` or `apply SCRIPT MAILBOX`. |
 | `<account>/.mailfs/paused` | Present while paused. `touch` pauses; `rm` commits and resumes. |
 
 Operations:
@@ -106,6 +109,55 @@ The journal lives in `$XDG_STATE_HOME/mailfs/<account>/journal.json` (mode
 0600: it holds message bodies), so a pause survives a restart. `--paused`
 starts every account paused.
 
+## Sieve filters
+
+With `sieve = true` for an account, its Sieve scripts (RFC 5228) appear in
+`.sieve/`, managed over ManageSieve (RFC 5804, port 4190). Migadu and
+Dovecot both offer it.
+
+```console
+$ cd ~/mail/work/.sieve
+$ $EDITOR spam.sieve                  # saving stores it; the server checks it
+$ cat try/spam/INBOX                  # what it would do to each stored message
+INBOX/000412_Lunch.eml	keep
+INBOX/000413_You-won.eml	move Junk; flag \Seen
+$ echo spam > active                  # the server now runs it on new mail
+$ echo 'apply spam INBOX' > ../.mailfs/ctl   # and on the mail already stored
+```
+
+- **Saving** stores the script with `PUTSCRIPT`. A script the server refuses
+  fails the write with `Bad message`. The file keeps your text so you can fix
+  it, and `.mailfs/status` gives the server's reason under `sieve.error`. `rm`
+  of a refused edit returns to the stored copy. An empty script is refused,
+  because it would keep every message: delete a script with `rm`.
+- **Editors** work both ways: writing in place, and writing a temporary file
+  that is renamed over the script (`sed -i`, most atomic savers).
+- **`active`** holds the active script's name. Write a name to switch, `rm`
+  it to run none. The server refuses `rm` of the active script (`Device or
+  resource busy`). `mv a.sieve b.sieve` renames, and the active flag follows.
+  A rename to a name without `.sieve` is refused, as it would move the active
+  flag to what is likely a backup.
+- **`try/SCRIPT/MAILBOX`** runs the script on every message the mailbox
+  holds, with Dovecot's Sieve engine (Pigeonhole's `sieve-test`), and prints
+  one line per message: the file, then what `apply` would do. A mailbox in a
+  subfolder is named by its path joined with `+`, as in `.search/`.
+- **`apply SCRIPT MAILBOX`** does it: `fileinto` moves the message,
+  `discard` moves it to Trash, and flag actions add flags. Redirect, reject,
+  vacation and copies to several folders are reported, never carried out on
+  stored mail. Paused, `apply` shows the result before you commit it.
+
+The local engine is not the server's: Migadu runs its own. They agree on
+the standard and on the common extensions. Stored mail has no envelope, so a
+dry run takes the envelope sender from `From` and the recipient from the
+account's address.
+
+Paused mode covers scripts too: saves, renames, deletes and activation are
+journaled and reach the server on commit. While paused, each save is still
+checked at once with `CHECKSCRIPT`, which changes nothing on the server.
+
+A writable active script can redirect or discard every future message.
+Any process that can write to the mount can change it.
+
 ## Push
 
 Each account holds two IMAP connections. One serves filesystem requests. The
@@ -185,6 +237,8 @@ smtp_host = "smtp.example.org"
 # smtp_port = 587, smtp_tls = "starttls"
 # cache = "full"                           full | metadata | off
 # cache_key_credential = "work-cache-key"  any password_* kind, as cache_key_*
+# sieve = false                            true: scripts in .sieve/
+# sieve_host = imap_host, sieve_port = 4190, sieve_tls = "starttls"
 ```
 
 The account name becomes the directory name. Passwords never go in the file.
@@ -322,6 +376,10 @@ runs Dovecot and the NixOS service. Its phases prove:
 - **drafts:** a draft in `send/` survives a restart in a 0600 file, closing
   it sends nothing, a bad `.final` rename fails and keeps the draft, and a
   good one queues the send while paused;
+- **sieve:** scripts are stored, refused with the reason in status, edited
+  in place, by `sed -i` and by vim, renamed with the active flag, activated
+  and deactivated, journaled while paused; `try/` predicts a move into Spam,
+  and `apply` while paused shows it before the commit moves the message;
 - **crash:** after a SIGKILL, the unit clears the dead mount and the restart
   serves again.
 

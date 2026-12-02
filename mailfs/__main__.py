@@ -29,6 +29,7 @@ from .drafts import Drafts
 from .fs import MailFs
 from .journal import Journal
 from .secrets import SecretError, read_secret
+from .sievetest import SieveTester
 
 log = logging.getLogger("mailfs")
 
@@ -117,7 +118,9 @@ async def run(args: argparse.Namespace) -> int:
         except (OSError, SecretError) as exc:
             log.error("%s: no cache key, running without the cache: %s", cfg.name, exc)
             cache = None
-        accounts[cfg.name] = Account(cfg, journal, _on_change, cache, Drafts(state / "drafts"))
+        accounts[cfg.name] = Account(
+            cfg, journal, _on_change, cache, Drafts(state / "drafts"), SieveTester.from_env()
+        )
 
     try:
         allowed = [pwd.getpwnam(name) for name in args.allow_user]

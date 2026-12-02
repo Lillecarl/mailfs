@@ -11,6 +11,7 @@ for it, while the unselected form pushed STATUS within seconds.
 from __future__ import annotations
 
 import contextlib
+import email.utils
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -42,17 +43,24 @@ from .imap_proto import (
     pairs,
     parse_seqset,
 )
+from .managesieve import Code, SieveError
+from .managesieve import session as sieve_session
 from .model import (
+    SCRIPT_OPS,
+    ActivateScript,
     Append,
     CreateMailbox,
     DeleteMailbox,
+    DeleteScript,
     Expunge,
     Mailbox,
     MessageMeta,
     MessageRef,
     Move,
     Op,
+    PutScript,
     RenameMailbox,
+    RenameScript,
     Send,
     SetFlags,
     View,
@@ -60,11 +68,15 @@ from .model import (
     describe,
     rewrite_ref,
 )
+from .sievetest import plan
 
 if TYPE_CHECKING:
     from .config import AccountConfig
     from .drafts import Drafts
     from .journal import Journal
+    from .managesieve import Session as SieveSession
+    from .model import Entry
+    from .sievetest import Outcome, SieveTester
 
 log = logging.getLogger(__name__)
 
@@ -82,7 +94,16 @@ type ChangeListener = Callable[[str, set[str]], None]
 MAILBOX_OPS: Final = (CreateMailbox, DeleteMailbox, RenameMailbox)
 
 # ParseError: a server response this client cannot read is a remote fault too.
-REMOTE_ERRORS: Final = (ImapError, ParseError, smtp.SmtpError, OSError, TimeoutError)
+REMOTE_ERRORS: Final = (
+    ImapError,
+    ParseError,
+    smtp.SmtpError,
+    SieveError,
+    OSError,
+    TimeoutError,
+)
+# ManageSieve has no push: after a failed first load, try again this often.
+SIEVE_RETRY: Final = 60.0
 
 
 class StaleRef(ImapError):
@@ -161,14 +182,23 @@ class Account:
         on_change: ChangeListener,
         cache: Cache | None = None,
         drafts: Drafts | None = None,
+        sieve_tester: SieveTester | None = None,
     ) -> None:
         self.cfg = cfg
         self.name = cfg.name
         self.journal = journal
         self.cache = cache
         self.drafts = drafts
+        self.sieve_tester = sieve_tester
         # Why the last `.final` rename in send/ failed; None once one succeeds.
         self.send_error: str | None = None
+        # The server's Sieve scripts, by name, and the active one ("" for none).
+        self.scripts: dict[str, bytes] = {}
+        self.active_script = ""
+        self.sieve_loaded = False
+        # The last refusal or warning from the Sieve server, for status.
+        self.sieve_error: str | None = None
+        self.sieve_warnings: str | None = None
         self._prefetch_wake = anyio.Event()
         # Bodies of messages moved through mailfs, by their new ref: carried
         # over to the new UID's row once a resync has created it.
@@ -220,6 +250,8 @@ class Account:
                 tg.start_soon(self._supervised, self._watcher)
                 if self.cache is not None and self.cfg.cache is CacheMode.FULL:
                     tg.start_soon(self._supervised, self._prefetcher)
+                if self.cfg.sieve is not None:
+                    tg.start_soon(self._supervised, self._load_scripts)
         finally:
             if self.cache is not None:
                 with anyio.CancelScope(shield=True):
@@ -518,8 +550,103 @@ class Account:
     def view(self) -> View:
         if self._view is None:
             ops = self.journal.ops if self.journal.paused else []
-            self._view = build_view(self.mailboxes, ops)
+            self._view = build_view(self.mailboxes, ops, self.scripts, self.active_script)
         return self._view
+
+    # Sieve -----------------------------------------------------------------
+
+    @contextlib.asynccontextmanager
+    async def _sieve(self) -> AsyncIterator[SieveSession]:
+        if self.cfg.sieve is None:
+            raise SieveError("sieve", "not enabled for this account")
+        async with sieve_session(self.cfg.sieve, self.cfg.user, self._password) as s:
+            yield s
+
+    async def _load_scripts(self) -> None:
+        # A retry, not a poll: nothing tells a client that the server is back.
+        while True:
+            if await self.refresh_scripts():
+                await anyio.sleep_forever()
+            await anyio.sleep(SIEVE_RETRY)
+
+    async def refresh_scripts(self) -> bool:
+        """Read every script from the server. Never raises for a remote fault."""
+        try:
+            async with self._sieve() as s:
+                listed = await s.list_scripts()
+                scripts = {script.name: await s.get_script(script.name) for script in listed}
+        except REMOTE_ERRORS as exc:
+            self.sieve_error = f"loading scripts: {exc}"
+            log.warning("%s: sieve: %s", self.name, self.sieve_error)
+            return False
+        self.scripts = scripts
+        self.active_script = next((s.name for s in listed if s.active), "")
+        self.sieve_loaded = True
+        self._invalidate_view()
+        return True
+
+    async def save_script(self, name: str, text: bytes) -> None:
+        """Store a script, or record it when paused. The server checks it either
+        way: PUTSCRIPT does, and while paused CHECKSCRIPT does it now, so a
+        commit cannot fail on a script known to be wrong."""
+        try:
+            if not text.strip():
+                raise SieveError("save", "an empty script keeps every message; rm it instead")
+            if self.journal.paused:
+                async with self._sieve() as s:
+                    self.sieve_warnings = await s.check_script(text) or None
+            await self.submit(PutScript(name, text))
+        except SieveError as exc:
+            self.sieve_error = f"{name}: {exc.text}"
+            raise
+        self.sieve_error = None
+
+    async def dry_run(self, script: str, mailbox: str) -> list[tuple[Entry, Outcome]]:
+        """`script` as the view holds it, run on each message `mailbox` shows."""
+        view = self.view
+        text = view.scripts.get(script)
+        box = view.mailboxes.get(mailbox)
+        if text is None or box is None:
+            missing = f"script {script!r}" if text is None else f"mailbox {mailbox!r}"
+            raise SieveError("dry-run", f"no {missing}", Code.NONEXISTENT)
+        if self.sieve_tester is None:
+            raise SieveError("dry-run", "sieve-test is not installed")
+        entries = sorted(box.entries.values(), key=lambda e: e.name)
+        messages: list[tuple[Entry, bytes]] = []
+        for entry in entries:
+            try:
+                raw = (
+                    await self.body(entry.source)
+                    if isinstance(entry.source, MessageRef)
+                    else entry.source
+                )
+            except StaleRef:
+                continue
+            messages.append((entry, raw))
+        recipient = email.utils.parseaddr(self.cfg.address)[1] or self.cfg.user
+        outcomes = await self.sieve_tester.run(
+            text, [(raw, mailbox) for _, raw in messages], recipient=recipient
+        )
+        return [(entry, outcome) for (entry, _), outcome in zip(messages, outcomes, strict=True)]
+
+    async def apply_script(self, script: str, mailbox: str) -> int:
+        """Do to stored mail what `script` would do on delivery: moves, Trash
+        for a discard, added flags. Each change is an ordinary op, so paused
+        mode shows them before a commit. Returns how many ops were made."""
+        trash = self.special("\\Trash", "Trash")
+        count = 0
+        for entry, outcome in await self.dry_run(script, mailbox):
+            if not isinstance(entry.source, MessageRef) or outcome.error is not None:
+                continue
+            p = plan(outcome, mailbox)
+            if not p.flags <= entry.flags:
+                await self.submit(SetFlags(entry.source, entry.flags | p.flags))
+                count += 1
+            dest = trash if p.trash else p.dest
+            if dest is not None and dest != mailbox and dest in self.view.mailboxes:
+                await self.submit(Move(entry.source, dest))
+                count += 1
+        return count
 
     def special(self, use: str, fallback: str) -> str | None:
         for box in self.mailboxes.values():
@@ -645,6 +772,8 @@ class Account:
                 return
         touched, _ = await self._execute(op)
         await self._settle(touched, relist=isinstance(op, MAILBOX_OPS))
+        if isinstance(op, SCRIPT_OPS):
+            await self.refresh_scripts()
 
     async def commit(self) -> int:
         async with self._journal_lock:
@@ -660,6 +789,7 @@ class Account:
         done = 0
         touched: set[str] = set()
         relist = False
+        scripts = False
 
         async def drop_head() -> None:
             self.journal.ops.pop(0)
@@ -681,6 +811,7 @@ class Account:
                     ]
                 touched |= boxes
                 relist |= isinstance(op, MAILBOX_OPS)
+                scripts |= isinstance(op, SCRIPT_OPS)
                 done += 1
                 await self.journal.save()
             self.journal.last_error = None
@@ -688,6 +819,8 @@ class Account:
             await self.journal.save()
             self._invalidate_view()
             await self._settle(touched, relist=relist)
+            if scripts:
+                await self.refresh_scripts()
         return done
 
     async def discard(self) -> int:
@@ -816,6 +949,22 @@ class Account:
                         exc,
                     )
                 return {sent}, None
+            case PutScript(name=n, text=t):
+                async with self._sieve() as s:
+                    self.sieve_warnings = await s.put_script(n, t) or None
+                return set(), None
+            case DeleteScript(name=n):
+                async with self._sieve() as s:
+                    await s.delete_script(n)
+                return set(), None
+            case RenameScript(old=o, new=n):
+                async with self._sieve() as s:
+                    await s.rename_script(o, n)
+                return set(), None
+            case ActivateScript(name=n):
+                async with self._sieve() as s:
+                    await s.set_active(n)
+                return set(), None
 
     async def _check_ref(self, conn: Connection, ref: MessageRef) -> None:
         result = await self._select(conn, ref.mailbox)
@@ -845,6 +994,19 @@ class Account:
             "pending": [describe(op) for op in self.journal.ops],
             "last_error": self.journal.last_error,
             "send_error": self.send_error,
+            **(
+                {
+                    "sieve": {
+                        "loaded": self.sieve_loaded,
+                        "scripts": sorted(self.scripts),
+                        "active": self.active_script or None,
+                        "error": self.sieve_error,
+                        "warnings": self.sieve_warnings,
+                    }
+                }
+                if self.cfg.sieve is not None
+                else {}
+            ),
             "error": self.error,
             "mailboxes": {n: len(b.messages) for n, b in sorted(self.mailboxes.items())},
             "cache": {

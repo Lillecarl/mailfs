@@ -5,16 +5,20 @@ import pytest
 
 from mailfs.journal import Journal
 from mailfs.model import (
+    ActivateScript,
     Append,
     CreateMailbox,
     DeleteMailbox,
+    DeleteScript,
     Expunge,
     Mailbox,
     MessageMeta,
     MessageRef,
     Move,
     Op,
+    PutScript,
     RenameMailbox,
+    RenameScript,
     Send,
     SetFlags,
     build_view,
@@ -89,6 +93,21 @@ def test_paused_mailbox_ops_and_append_and_send() -> None:
     assert view.sends == {"hi.eml": send}
 
 
+def test_paused_script_ops() -> None:
+    server = {"old": b"keep;\n", "spam": b"discard;\n"}
+    ops: list[Op] = [
+        PutScript("new", b"stop;\n"),
+        RenameScript("spam", "junk"),
+        DeleteScript("old"),
+    ]
+    view = build_view({}, ops, server, "spam")
+    assert view.scripts == {"new": b"stop;\n", "junk": b"discard;\n"}
+    assert view.active_script == "junk"
+    view = build_view({}, [*ops, ActivateScript("")], server, "spam")
+    assert view.active_script == ""
+    assert server == {"old": b"keep;\n", "spam": b"discard;\n"}
+
+
 def test_rewrite_ref_after_commit_move() -> None:
     new = MessageRef("Trash", 5, 1)
     assert rewrite_ref(SetFlags(REF, frozenset()), REF, new) == SetFlags(new, frozenset())
@@ -107,6 +126,10 @@ def test_rewrite_ref_after_commit_move() -> None:
         DeleteMailbox("a"),
         RenameMailbox("a", "b"),
         Send("n", "s@x", ("a@x", "b@x"), b"w", b"st", "subj"),
+        PutScript("spam", b'require "fileinto";\n'),
+        DeleteScript("spam"),
+        RenameScript("spam", "junk"),
+        ActivateScript(""),
     ],
 )
 def test_op_json_roundtrip(op: object) -> None:

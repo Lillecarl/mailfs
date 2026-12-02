@@ -47,6 +47,7 @@ class SieveError(Exception):
 
     def __init__(self, command: str, text: str, code: str = "") -> None:
         super().__init__(f"{command}: {f'({code}) ' if code else ''}{text}")
+        self.command = command
         self.code = code.split("/")[0].upper()
         self.text = text
 

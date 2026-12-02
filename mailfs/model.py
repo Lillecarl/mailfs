@@ -91,6 +91,10 @@ class OpKind(StrEnum):
     DELETE = "delete"
     RENAME = "rename"
     SEND = "send"
+    PUT_SCRIPT = "put-script"
+    DELETE_SCRIPT = "delete-script"
+    RENAME_SCRIPT = "rename-script"
+    ACTIVATE_SCRIPT = "activate-script"
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +156,49 @@ class Send:
     kind: OpKind = OpKind.SEND
 
 
-type Op = Move | Expunge | SetFlags | Append | CreateMailbox | DeleteMailbox | RenameMailbox | Send
+@dataclass(frozen=True, slots=True)
+class PutScript:
+    """Store a Sieve script, replacing one of the same name. Keeps it active if it was."""
+
+    name: str
+    text: bytes
+    kind: OpKind = OpKind.PUT_SCRIPT
+
+
+@dataclass(frozen=True, slots=True)
+class DeleteScript:
+    name: str
+    kind: OpKind = OpKind.DELETE_SCRIPT
+
+
+@dataclass(frozen=True, slots=True)
+class RenameScript:
+    old: str
+    new: str
+    kind: OpKind = OpKind.RENAME_SCRIPT
+
+
+@dataclass(frozen=True, slots=True)
+class ActivateScript:
+    name: str
+    """The script the server runs on delivery; "" for none."""
+    kind: OpKind = OpKind.ACTIVATE_SCRIPT
+
+
+type ScriptOp = PutScript | DeleteScript | RenameScript | ActivateScript
+SCRIPT_OPS: Final = (PutScript, DeleteScript, RenameScript, ActivateScript)
+
+type Op = (
+    Move
+    | Expunge
+    | SetFlags
+    | Append
+    | CreateMailbox
+    | DeleteMailbox
+    | RenameMailbox
+    | Send
+    | ScriptOp
+)
 
 
 def describe(op: Op) -> str:
@@ -173,6 +219,14 @@ def describe(op: Op) -> str:
             return f"rename mailbox {o} -> {n}"
         case Send(name=n, recipients=r, subject=s):
             return f"send {n!r} ({s!r}) to {', '.join(r)}"
+        case PutScript(name=n, text=t):
+            return f"store sieve script {n} ({len(t)} bytes)"
+        case DeleteScript(name=n):
+            return f"delete sieve script {n}"
+        case RenameScript(old=o, new=n):
+            return f"rename sieve script {o} -> {n}"
+        case ActivateScript(name=n):
+            return f"activate sieve script {n}" if n else "deactivate sieve scripts"
 
 
 def rewrite_ref(op: Op, old: MessageRef, new: MessageRef) -> Op:
@@ -224,6 +278,12 @@ def op_to_json(op: Op) -> JsonOp:
                 "stored": _b64(op.stored),
                 "subject": op.subject,
             }
+        case PutScript(name=n, text=t):
+            return {"kind": op.kind, "name": n, "text": _b64(t)}
+        case DeleteScript(name=n) | ActivateScript(name=n):
+            return {"kind": op.kind, "name": n}
+        case RenameScript(old=o, new=n):
+            return {"kind": op.kind, "old": o, "new": n}
 
 
 def op_from_json(d: JsonOp) -> Op:
@@ -257,6 +317,14 @@ def op_from_json(d: JsonOp) -> Op:
                 stored=base64.b64decode(str(d["stored"])),
                 subject=str(d["subject"]),
             )
+        case OpKind.PUT_SCRIPT:
+            return PutScript(str(d["name"]), base64.b64decode(str(d["text"])))
+        case OpKind.DELETE_SCRIPT:
+            return DeleteScript(str(d["name"]))
+        case OpKind.RENAME_SCRIPT:
+            return RenameScript(str(d["old"]), str(d["new"]))
+        case OpKind.ACTIVATE_SCRIPT:
+            return ActivateScript(str(d["name"]))
 
 
 # The view -----------------------------------------------------------------
@@ -288,6 +356,8 @@ class MailboxView:
 class View:
     mailboxes: dict[str, MailboxView]
     sends: dict[str, Send]
+    scripts: dict[str, bytes] = field(default_factory=dict)
+    active_script: str = ""
 
     def locate(self, ref: MessageRef) -> tuple[str, str] | None:
         for box in self.mailboxes.values():
@@ -317,8 +387,13 @@ def _renamed(name: str, old: str, new: str, delim: str | None) -> str | None:
     return None
 
 
-def build_view(mailboxes: dict[str, Mailbox], ops: list[Op]) -> View:
-    view = View(mailboxes={}, sends={})
+def build_view(
+    mailboxes: dict[str, Mailbox],
+    ops: list[Op],
+    scripts: dict[str, bytes] | None = None,
+    active_script: str = "",
+) -> View:
+    view = View(mailboxes={}, sends={}, scripts=dict(scripts or {}), active_script=active_script)
     for box in mailboxes.values():
         mv = MailboxView(box.name, box.delimiter, box.selectable)
         for uid, meta in box.messages.items():
@@ -381,4 +456,15 @@ def build_view(mailboxes: dict[str, Mailbox], ops: list[Op]) -> View:
                 view.mailboxes = renamed
             case Send():
                 view.sends[op.name] = op
+            case PutScript(name=n, text=t):
+                view.scripts[n] = t
+            case DeleteScript(name=n):
+                view.scripts.pop(n, None)
+            case RenameScript(old=old, new=new):
+                if old in view.scripts:
+                    view.scripts[new] = view.scripts.pop(old)
+                    if view.active_script == old:
+                        view.active_script = new
+            case ActivateScript(name=n):
+                view.active_script = n
     return view

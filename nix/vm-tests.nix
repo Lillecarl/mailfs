@@ -38,10 +38,14 @@ in
       script = ../tests/vm/drafts.py;
       after = [ "search" ];
     };
+    phases.sieve = {
+      script = ../tests/vm/sieve.py;
+      after = [ "drafts" ];
+    };
     # Last: it kills mailfs, and phases without an ordering may run at once.
     phases.crash = {
       script = ../tests/vm/crash.py;
-      after = [ "drafts" ];
+      after = [ "sieve" ];
     };
     nodes.machine =
       { config, pkgs, ... }:
@@ -68,10 +72,22 @@ in
             dovecot_config_version = config.services.dovecot2.package.version;
             dovecot_storage_version = config.services.dovecot2.package.version;
             protocols.imap = true;
+            protocols.sieve = true;
             mail_driver = "maildir";
             mail_path = "~/Maildir";
+            "sieve_script personal" = {
+              driver = "file";
+              path = "~/sieve";
+              active_path = "~/.dovecot.sieve";
+            };
           };
         };
+        # The module loads Pigeonhole from systemPackages.
+        environment.systemPackages = [
+          config.services.dovecot2.package
+          pkgs.dovecot_pigeonhole
+          pkgs.vim
+        ];
 
         # Root-only, as sops-nix would leave it. Plaintext in the store, which
         # is fine for a test password and nothing else.
@@ -99,14 +115,16 @@ in
               port = 25;
               tls = "plain";
             };
+            sieve = {
+              enable = true;
+              tls = "plain";
+            };
             passwordCredentialFile = secret;
           };
         };
         # Ordering only, no `wants`: the offline phase starts mailfs with
         # Dovecot stopped, and a `wants` would start Dovecot with it.
         systemd.services.mailfs.after = [ "dovecot.service" ];
-
-        environment.systemPackages = [ config.services.dovecot2.package ];
       };
   };
 }
