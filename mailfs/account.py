@@ -627,9 +627,12 @@ class Account:
             self._wake.set()
         if self.cache is not None and self._moved_hashes:
             # Rows the resync did not create yet stay pending for the next one.
-            for ref, digest in list(self._moved_hashes.items()):
-                if await self.cache.set_hash(ref, digest):
-                    del self._moved_hashes[ref]
+            try:
+                for ref, digest in list(self._moved_hashes.items()):
+                    if await self.cache.set_hash(ref, digest):
+                        del self._moved_hashes[ref]
+            except CacheError as exc:
+                log.warning("%s: cache: %s", self.name, exc)
 
     async def submit(self, op: Op) -> None:
         """Run `op` now, or record it when paused."""
