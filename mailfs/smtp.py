@@ -159,8 +159,14 @@ async def send_message(
             OSError,
             TimeoutError,
             SmtpError,
+            ValueError,
+            # A server that hangs up after 250 fails QUIT's send or its reply,
+            # depending on timing: both ends of the race are listed.
             anyio.EndOfStream,
+            anyio.IncompleteRead,
+            anyio.DelimiterNotFound,
             anyio.BrokenResourceError,
+            anyio.ClosedResourceError,
         ) as exc:
             log.debug("SMTP QUIT after acceptance failed: %r", exc)
     finally:

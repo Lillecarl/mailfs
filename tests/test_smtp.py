@@ -28,10 +28,12 @@ class FakeSmtp:
         *,
         refuse_rcpt: bool = False,
         hang_up_after_accept: bool = False,
+        hang_up_on_quit: bool = False,
     ) -> None:
         self.server_ctx = server_ctx
         self.refuse_rcpt = refuse_rcpt
         self.hang_up_after_accept = hang_up_after_accept
+        self.hang_up_on_quit = hang_up_on_quit
         self.commands: list[str] = []
         self.data = b""
 
@@ -75,7 +77,9 @@ class FakeSmtp:
                     await stream.aclose()
                     return
             elif verb == "QUIT":
-                await say("221 bye")
+                if not self.hang_up_on_quit:
+                    await say("221 bye")
+                await stream.aclose()
                 return
             else:
                 await say("250 ok")
@@ -133,13 +137,16 @@ async def test_refused_recipient_raises() -> None:
         await _run(fake, TlsMode.PLAIN, None)
 
 
-async def test_hang_up_after_accept_is_success() -> None:
+@pytest.mark.parametrize("on_quit", [False, True], ids=["after-250", "on-quit"])
+async def test_hang_up_after_accept_is_success(on_quit: bool) -> None:
     # The mail is out; reporting failure here would make the caller resend it.
+    # after-250 races QUIT's send against its reply; on-quit always fails the
+    # reply read (IncompleteRead).
     ca = trustme.CA()
     server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     ca.issue_cert("127.0.0.1").configure_cert(server_ctx)
     client_ctx = ssl.create_default_context()
     ca.configure_trust(client_ctx)
-    fake = FakeSmtp(server_ctx, hang_up_after_accept=True)
+    fake = FakeSmtp(server_ctx, hang_up_after_accept=not on_quit, hang_up_on_quit=on_quit)
     await _run(fake, TlsMode.STARTTLS, client_ctx)
-    assert fake.commands[-1].startswith("DATA")
+    assert fake.data
