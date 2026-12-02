@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
 from pathlib import Path
 from typing import Final
@@ -134,12 +135,23 @@ async def run(args: argparse.Namespace) -> int:
             )
             tg.cancel_scope.cancel()
             return 1
+        tg.start_soon(_terminate_on_sigterm)
         try:
             await pyfuse3.main()
         finally:
             pyfuse3.close(unmount=True)
             tg.cancel_scope.cancel()
     return 0
+
+
+async def _terminate_on_sigterm() -> None:
+    # systemd stops a service with SIGTERM. Python's default action kills the
+    # process with the mount still attached; this lets main() return instead.
+    with anyio.open_signal_receiver(signal.SIGTERM) as signals:
+        async for _ in signals:
+            log.info("SIGTERM: unmounting")
+            pyfuse3.terminate()
+            return
 
 
 def _only_interrupts(exc: BaseException) -> bool:
