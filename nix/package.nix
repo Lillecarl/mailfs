@@ -14,6 +14,7 @@ python3Packages.buildPythonApplication (finalAttrs: {
     root = ../.;
     fileset = lib.fileset.unions [
       ../pyproject.toml
+      ../LICENSE
       (lib.fileset.fileFilter (f: !f.hasExt "pyc") ../mailfs)
       (lib.fileset.fileFilter (f: !f.hasExt "pyc") ../tests)
     ];
@@ -48,7 +49,7 @@ python3Packages.buildPythonApplication (finalAttrs: {
 
   meta = {
     description = "IMAP mailbox as a FUSE filesystem, with an SMTP outbox";
-    license = lib.licenses.mit;
+    license = lib.licenses.eupl12;
     mainProgram = "mailfs";
     platforms = lib.platforms.linux;
   };

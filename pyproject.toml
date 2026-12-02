@@ -3,6 +3,8 @@ name = "mailfs"
 version = "0.1.0"
 description = "IMAP mailbox as a FUSE filesystem, with an SMTP outbox"
 requires-python = ">=3.12"
+license = "EUPL-1.2"
+license-files = ["LICENSE"]
 dependencies = ["anyio", "pyfuse3", "trio"]
 
 [project.scripts]

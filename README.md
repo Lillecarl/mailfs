@@ -193,3 +193,7 @@ visible only inside that namespace.
   broken. The keeper task then reconnects, instead of trying to resynchronise.
 - A mailbox called `send` or `.mailfs` is hidden by the directory of the same
   name, with a warning in the log.
+
+## License
+
+EUPL-1.2. See [LICENSE](LICENSE).
