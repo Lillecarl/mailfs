@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 from email.header import decode_header, make_header
 from typing import TYPE_CHECKING, Final
@@ -32,6 +32,7 @@ from .imap import (
     mailbox_arg,
 )
 from .imap_proto import (
+    ParseError,
     Response,
     Value,
     as_int,
@@ -72,7 +73,10 @@ CONNECT_WAIT: Final = 30.0
 type ChangeListener = Callable[[str, set[str]], None]
 """Called with the account name and the mailboxes whose contents changed."""
 
-REMOTE_ERRORS: Final = (ImapError, smtp.SmtpError, OSError, TimeoutError)
+MAILBOX_OPS: Final = (CreateMailbox, DeleteMailbox, RenameMailbox)
+
+# ParseError: a server response this client cannot read is a remote fault too.
+REMOTE_ERRORS: Final = (ImapError, ParseError, smtp.SmtpError, OSError, TimeoutError)
 
 
 class StaleRef(ImapError):
@@ -163,6 +167,9 @@ class Account:
         self.watching = False
         self.error: str | None = None
         self.first_sync = anyio.Event()
+        # Serialises everything that reads or rewrites the journal, so two
+        # commits cannot both run ops[0].
+        self._journal_lock = anyio.Lock()
 
     # Lifecycle ------------------------------------------------------------
 
@@ -181,9 +188,20 @@ class Account:
             self.first_sync.set()
             return
         async with anyio.create_task_group() as tg:
-            tg.start_soon(self._keeper)
-            tg.start_soon(self._syncer)
-            tg.start_soon(self._watcher)
+            tg.start_soon(self._supervised, self._keeper)
+            tg.start_soon(self._supervised, self._syncer)
+            tg.start_soon(self._supervised, self._watcher)
+
+    async def _supervised(self, loop: Callable[[], Awaitable[None]]) -> None:
+        """Restart `loop` on any fault. One account's bug must not unmount the others."""
+        backoff = 1.0
+        while True:
+            try:
+                await loop()
+            except Exception:
+                log.exception("%s: %s crashed; restarting", self.name, loop.__name__)
+            await anyio.sleep(backoff)
+            backoff = min(backoff * 2, 60.0)
 
     async def _keeper(self) -> None:
         backoff = 1.0
@@ -277,7 +295,13 @@ class Account:
         uidvalidity = uidnext = modseq = 0
         exists = 0
         vanished: set[int] = set()
-        for r in result.untagged:
+        # RFC 7162: with QRESYNC, what precedes [CLOSED] is about the mailbox
+        # that was selected before, and its VANISHED must not land here.
+        untagged = result.untagged
+        closed = [i for i, r in enumerate(untagged) if _code(r, "CLOSED") is not None]
+        if closed:
+            untagged = untagged[closed[-1] + 1 :]
+        for r in untagged:
             if r.kind == "EXISTS" and r.number is not None:
                 exists = r.number
             elif r.kind == "VANISHED":
@@ -464,79 +488,110 @@ class Account:
 
     # Writing --------------------------------------------------------------
 
+    async def _settle(self, touched: set[str], *, relist: bool) -> None:
+        """Resync after a change that already happened. Never raises.
+
+        The change is done; failing the syscall now would make the user
+        repeat it. A sync that fails is left to the syncer.
+        """
+        try:
+            await self.resync(touched, relist=relist)
+        except REMOTE_ERRORS as exc:
+            log.warning("%s: resync after change failed, deferring: %s", self.name, exc)
+            self._dirty |= touched
+            self._relist |= relist
+            self._wake.set()
+
     async def submit(self, op: Op) -> None:
         """Run `op` now, or record it when paused."""
-        if self.journal.paused:
-            self.journal.ops.append(op)
-            await self.journal.save()
-            self._invalidate_view()
-            self._on_change(self.name, set(self.mailboxes))
-            return
+        async with self._journal_lock:
+            if self.journal.paused:
+                self.journal.ops.append(op)
+                await self.journal.save()
+                self._invalidate_view()
+                self._on_change(self.name, set(self.mailboxes))
+                return
         touched, _ = await self._execute(op)
-        await self.resync(
-            touched,
-            relist=isinstance(op, CreateMailbox | DeleteMailbox | RenameMailbox),
-        )
+        await self._settle(touched, relist=isinstance(op, MAILBOX_OPS))
 
     async def commit(self) -> int:
+        async with self._journal_lock:
+            return await self._commit()
+
+    async def _commit(self) -> int:
         """Replay the journal in order. Returns how many ops ran.
 
         Stops at the first failure and keeps it and everything after it.
-        A Send whose SMTP step succeeded is never kept: replaying it would
-        send the mail twice.
+        A Send leaves the journal the moment SMTP accepts it, before it is
+        filed in Sent: a crash in between must not send it again.
         """
         done = 0
         touched: set[str] = set()
         relist = False
+
+        async def drop_head() -> None:
+            self.journal.ops.pop(0)
+            await self.journal.save()
+
         try:
             while self.journal.ops:
                 op = self.journal.ops[0]
                 try:
-                    boxes, moved = await self._execute(op)
+                    boxes, moved = await self._execute(op, on_sent=drop_head)
                 except REMOTE_ERRORS as exc:
                     self.journal.last_error = f"{describe(op)}: {exc}"
                     raise
-                self.journal.ops.pop(0)
+                if not isinstance(op, Send):
+                    self.journal.ops.pop(0)
                 if moved is not None:
                     self.journal.ops = [
                         rewrite_ref(o, moved[0], moved[1]) for o in self.journal.ops
                     ]
                 touched |= boxes
-                relist |= isinstance(op, CreateMailbox | DeleteMailbox | RenameMailbox)
+                relist |= isinstance(op, MAILBOX_OPS)
                 done += 1
                 await self.journal.save()
             self.journal.last_error = None
         finally:
             await self.journal.save()
-            await self.resync(touched, relist=relist)
+            self._invalidate_view()
+            await self._settle(touched, relist=relist)
         return done
 
     async def discard(self) -> int:
-        count = len(self.journal.ops)
-        self.journal.ops = []
-        self.journal.last_error = None
-        await self.journal.save()
+        async with self._journal_lock:
+            count = len(self.journal.ops)
+            self.journal.ops = []
+            self.journal.last_error = None
+            await self.journal.save()
         self._invalidate_view()
         self._on_change(self.name, set(self.mailboxes))
         return count
 
     async def cancel_send(self, name: str) -> None:
-        self.journal.ops = [
-            op for op in self.journal.ops if not (isinstance(op, Send) and op.name == name)
-        ]
-        await self.journal.save()
+        async with self._journal_lock:
+            self.journal.ops = [
+                op for op in self.journal.ops if not (isinstance(op, Send) and op.name == name)
+            ]
+            await self.journal.save()
         self._invalidate_view()
 
     async def set_paused(self, paused: bool) -> None:
-        if not paused and self.journal.ops:
-            await self.commit()
-        self.journal.paused = paused
-        await self.journal.save()
+        async with self._journal_lock:
+            if not paused and self.journal.ops:
+                await self._commit()
+            self.journal.paused = paused
+            await self.journal.save()
         self._invalidate_view()
         self._on_change(self.name, set(self.mailboxes))
 
-    async def _execute(self, op: Op) -> tuple[set[str], tuple[MessageRef, MessageRef] | None]:
-        """Run one op on the server: (mailboxes to resync, (old, new) ref if it moved)."""
+    async def _execute(
+        self, op: Op, *, on_sent: Callable[[], Awaitable[None]] | None = None
+    ) -> tuple[set[str], tuple[MessageRef, MessageRef] | None]:
+        """Run one op on the server: (mailboxes to resync, (old, new) ref if it moved).
+
+        `on_sent` runs after SMTP accepts a Send and before it is filed in Sent.
+        """
         log.info("%s: %s", self.name, describe(op))
         match op:
             case Move(ref=ref, dest=dest):
@@ -606,6 +661,8 @@ class Account:
                     list(op.recipients),
                     op.wire,
                 )
+                if on_sent is not None:
+                    await on_sent()
                 sent = self.special("\\Sent", "Sent")
                 if sent is None:
                     return set(), None
