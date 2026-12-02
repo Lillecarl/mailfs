@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Final
 import anyio
 
 from . import smtp
+from .cache import Cache, CacheError, CacheMode
 from .imap import (
     CommandFailed,
     Connection,
@@ -37,6 +38,7 @@ from .imap_proto import (
     Value,
     as_int,
     as_text,
+    format_seqset,
     pairs,
     parse_seqset,
 )
@@ -68,6 +70,9 @@ log = logging.getLogger(__name__)
 FETCH_ITEMS: Final = "UID FLAGS RFC822.SIZE INTERNALDATE ENVELOPE"
 NOTIFY_SET: Final = "NOTIFY SET STATUS (personal (MessageNew MessageExpunge FlagChange MailboxName SubscriptionChange))"
 BODY_CACHE_BYTES: Final = 64 << 20
+# Bodies per prefetch FETCH. Small enough that a FUSE read queued behind the
+# connection lock waits for one modest batch, not a whole mailbox.
+PREFETCH_BATCH: Final = 25
 CONNECT_WAIT: Final = 30.0
 
 type ChangeListener = Callable[[str, set[str]], None]
@@ -87,7 +92,7 @@ def _decode_header(value: Value) -> str:
     text = as_text(value) or ""
     try:
         return str(make_header(decode_header(text)))
-    except (ValueError, LookupError):
+    except ValueError, LookupError:
         return text
 
 
@@ -148,10 +153,22 @@ def _copyuid(result: Result) -> tuple[int, int] | None:
 
 
 class Account:
-    def __init__(self, cfg: AccountConfig, journal: Journal, on_change: ChangeListener) -> None:
+    def __init__(
+        self,
+        cfg: AccountConfig,
+        journal: Journal,
+        on_change: ChangeListener,
+        cache: Cache | None = None,
+    ) -> None:
         self.cfg = cfg
         self.name = cfg.name
         self.journal = journal
+        self.cache = cache
+        self._prefetch_wake = anyio.Event()
+        # Bodies of messages moved through mailfs, by their new ref: carried
+        # over to the new UID's row once a resync has created it.
+        self._moved_hashes: dict[MessageRef, str] = {}
+        self.cache_stats: dict[str, int] = {}
         self._on_change = on_change
         self._password = ""
         self._conn: Connection | None = None
@@ -179,18 +196,51 @@ class Account:
         `first_sync` is set after the first sync attempt, whether it worked or
         not, so a mount of several accounts waits for none that is down.
         The caller loads the journal first.
+
+        With a cache, its state is served before anything touches the network:
+        `first_sync` is set as soon as it is loaded, and QRESYNC catches up.
         """
         try:
+            await self._open_cache()
             self._password = await self.cfg.password()
         except (OSError, ValueError) as exc:
             self.error = f"no password: {exc}"
             log.error("%s: %s", self.name, self.error)
             self.first_sync.set()
             return
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(self._supervised, self._keeper)
-            tg.start_soon(self._supervised, self._syncer)
-            tg.start_soon(self._supervised, self._watcher)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(self._supervised, self._keeper)
+                tg.start_soon(self._supervised, self._syncer)
+                tg.start_soon(self._supervised, self._watcher)
+                if self.cache is not None and self.cfg.cache is CacheMode.FULL:
+                    tg.start_soon(self._supervised, self._prefetcher)
+        finally:
+            if self.cache is not None:
+                with anyio.CancelScope(shield=True):
+                    await self.cache.close()
+
+    async def _open_cache(self) -> None:
+        if self.cache is None:
+            return
+        try:
+            await self.cache.open()
+            self.mailboxes = await self.cache.load()
+        except CacheError as exc:
+            # Serving without the cache beats not serving at all; status says why.
+            self.error = f"cache disabled: {exc}"
+            log.error("%s: %s", self.name, self.error)
+            self.cache = None
+            return
+        self._invalidate_view()
+        if self.mailboxes:
+            log.info(
+                "%s: %d mailboxes, %d messages from the cache",
+                self.name,
+                len(self.mailboxes),
+                sum(len(b.messages) for b in self.mailboxes.values()),
+            )
+            self.first_sync.set()
 
     async def _supervised(self, loop: Callable[[], Awaitable[None]]) -> None:
         """Restart `loop` on any fault. One account's bug must not unmount the others."""
@@ -239,7 +289,7 @@ class Account:
                 raise ConnectionLost("not connected")
             try:
                 yield conn
-            except (ConnectionLost, TimeoutError):
+            except ConnectionLost, TimeoutError:
                 conn.abort()
                 raise
             except BaseException:
@@ -269,6 +319,8 @@ class Account:
         self.mailboxes = seen
         for name in gone:
             self._dirty.discard(name)
+        if gone and self.cache is not None:
+            await self.cache.drop_mailboxes(gone)
 
     async def _select(self, conn: Connection, name: str, *extra: str) -> Result:
         conn.selected = None
@@ -359,7 +411,21 @@ class Account:
         box.uidnext = uidnext
         box.highestmodseq = modseq
         box.synced = True
-        return before != (box.uidvalidity, box.messages)
+        old_uidvalidity, old_messages = before
+        if self.cache is not None:
+            reset = old_uidvalidity != uidvalidity
+            await self.cache.save_mailbox(
+                box,
+                changed=[
+                    m for uid, m in box.messages.items() if reset or old_messages.get(uid) != m
+                ],
+                removed=[] if reset else [uid for uid in old_messages if uid not in box.messages],
+                reset=reset,
+            )
+        changed = before != (box.uidvalidity, box.messages)
+        if changed:
+            self._prefetch_wake.set()
+        return changed
 
     async def resync(self, names: set[str], *, relist: bool = False) -> None:
         """Sync now, and tell the listener what changed."""
@@ -459,25 +525,78 @@ class Account:
     # Reading --------------------------------------------------------------
 
     async def body(self, ref: MessageRef) -> bytes:
+        """Memory, then the disk cache, then the server (stored on the way back)."""
         cached = self._bodies.get(ref)
         if cached is not None:
             self._bodies[ref] = self._bodies.pop(ref)
             return cached
+        if self.cache is not None and (data := await self.cache.body(ref)) is not None:
+            self._remember(ref, data)
+            return data
         async with self._locked() as conn:
-            box = self.mailboxes.get(ref.mailbox)
-            if conn.selected != ref.mailbox or box is None or box.uidvalidity != ref.uidvalidity:
-                result = await self._select(conn, ref.mailbox)
-                for r in result.untagged:
-                    if (code := _code(r, "UIDVALIDITY")) and as_int(code[1]) != ref.uidvalidity:
-                        raise StaleRef(f"{ref.mailbox} has a new UIDVALIDITY")
-            fetched = await conn.command("UID", "FETCH", str(ref.uid), "(BODY.PEEK[])")
+            fetched = await self._fetch_bodies(conn, ref.mailbox, ref.uidvalidity, [ref.uid])
+        data = fetched.get(ref.uid)
+        if data is None:
+            raise StaleRef(f"{ref.mailbox}#{ref.uid} is gone")
+        if self.cache is not None:
+            await self.cache.put_bodies([(ref, data)])
+        self._remember(ref, data)
+        return data
+
+    async def _fetch_bodies(
+        self, conn: Connection, mailbox: str, uidvalidity: int, uids: list[int]
+    ) -> dict[int, bytes]:
+        """`BODY.PEEK[]` of some UIDs, by UID. Missing ones are gone from the server."""
+        box = self.mailboxes.get(mailbox)
+        if conn.selected != mailbox or box is None or box.uidvalidity != uidvalidity:
+            result = await self._select(conn, mailbox)
+            for r in result.untagged:
+                if (code := _code(r, "UIDVALIDITY")) and as_int(code[1]) != uidvalidity:
+                    raise StaleRef(f"{mailbox} has a new UIDVALIDITY")
+        fetched = await conn.command("UID", "FETCH", format_seqset(uids), "(UID BODY.PEEK[])")
+        out: dict[int, bytes] = {}
         for r in fetched.of("FETCH"):
             fields = pairs(r.values[0])
             data = fields.get("BODY[]")
-            if fields.get("UID") == ref.uid and isinstance(data, bytes):
-                self._remember(ref, data)
-                return data
-        raise StaleRef(f"{ref.mailbox}#{ref.uid} is gone")
+            uid = fields.get("UID")
+            if isinstance(uid, int) and isinstance(data, bytes):
+                out[uid] = data
+        return out
+
+    async def _prefetcher(self) -> None:
+        """Download every body the cache lacks, in batches, after each change.
+
+        The connection lock is released between batches, so a FUSE read waits
+        for at most one batch.
+        """
+        cache = self.cache
+        if cache is None:
+            return
+        while True:
+            fetched = 0
+            while missing := await cache.missing_bodies(PREFETCH_BATCH):
+                by_box: dict[tuple[str, int], list[int]] = {}
+                for ref in missing:
+                    by_box.setdefault((ref.mailbox, ref.uidvalidity), []).append(ref.uid)
+                stored: list[tuple[MessageRef, bytes]] = []
+                for (mailbox, uidvalidity), uids in by_box.items():
+                    try:
+                        async with self._locked() as conn:
+                            bodies = await self._fetch_bodies(conn, mailbox, uidvalidity, uids)
+                    except StaleRef:
+                        continue
+                    stored += [(MessageRef(mailbox, uidvalidity, u), b) for u, b in bodies.items()]
+                if not stored:
+                    # Rows the server no longer has; the next sync drops them.
+                    break
+                await cache.put_bodies(stored)
+                fetched += len(stored)
+            if fetched:
+                dropped = await cache.collect_garbage()
+                log.info("%s: cached %d bodies, dropped %d", self.name, fetched, dropped)
+            self.cache_stats = await cache.stats()
+            await self._prefetch_wake.wait()
+            self._prefetch_wake = anyio.Event()
 
     def _remember(self, ref: MessageRef, data: bytes) -> None:
         self._bodies[ref] = data
@@ -501,6 +620,11 @@ class Account:
             self._dirty |= touched
             self._relist |= relist
             self._wake.set()
+        if self.cache is not None and self._moved_hashes:
+            # Rows the resync did not create yet stay pending for the next one.
+            for ref, digest in list(self._moved_hashes.items()):
+                if await self.cache.set_hash(ref, digest):
+                    del self._moved_hashes[ref]
 
     async def submit(self, op: Op) -> None:
         """Run `op` now, or record it when paused."""
@@ -595,6 +719,7 @@ class Account:
         log.info("%s: %s", self.name, describe(op))
         match op:
             case Move(ref=ref, dest=dest):
+                digest = await self.cache.hash_of(ref) if self.cache is not None else None
                 async with self._locked() as conn:
                     await self._check_ref(conn, ref)
                     if "MOVE" in conn.capabilities:
@@ -604,6 +729,8 @@ class Account:
                         await self._expunge_uid(conn, ref.uid)
                 copied = _copyuid(result)
                 moved = (ref, MessageRef(dest, *copied)) if copied else None
+                if moved is not None and digest is not None:
+                    self._moved_hashes[moved[1]] = digest
                 return {ref.mailbox, dest}, moved
             case Expunge(ref=ref):
                 async with self._locked() as conn:
@@ -711,5 +838,9 @@ class Account:
             "last_error": self.journal.last_error,
             "error": self.error,
             "mailboxes": {n: len(b.messages) for n, b in sorted(self.mailboxes.items())},
+            "cache": {
+                "mode": self.cfg.cache.value if self.cache is not None else CacheMode.OFF.value,
+                **self.cache_stats,
+            },
             "time": time.time(),
         }

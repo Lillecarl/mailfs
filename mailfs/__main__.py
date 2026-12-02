@@ -23,8 +23,10 @@ import trio
 
 from . import config
 from .account import Account
+from .cache import Cache, CacheMode, generated_key
 from .fs import MailFs
 from .journal import Journal
+from .secrets import SecretError, read_secret
 
 log = logging.getLogger("mailfs")
 
@@ -76,6 +78,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+async def _cache_for(cfg: config.AccountConfig, state: anyio.Path) -> Cache | None:
+    if cfg.cache is CacheMode.OFF:
+        return None
+    if cfg.cache_key is not None:
+        key = await read_secret(cfg.cache_key)
+    else:
+        key = await generated_key(state / "cache.key")
+    return Cache(state / "cache.db", key)
+
+
 def _on_change(account: str, mailboxes: set[str]) -> None:
     if mailboxes:
         log.info("%s: changed: %s", account, ", ".join(sorted(mailboxes)))
@@ -90,14 +102,20 @@ async def run(args: argparse.Namespace) -> int:
 
     accounts: dict[str, Account] = {}
     for cfg in configs:
-        journal = Journal(anyio.Path(args.state_dir) / cfg.name / "journal.json")
+        state = anyio.Path(args.state_dir) / cfg.name
+        journal = Journal(state / "journal.json")
         await journal.load()
         if args.paused and not journal.paused:
             journal.paused = True
             await journal.save()
         if journal.paused:
             log.warning("%s: paused, %d op(s) pending", cfg.name, len(journal.ops))
-        accounts[cfg.name] = Account(cfg, journal, _on_change)
+        try:
+            cache = await _cache_for(cfg, state)
+        except (OSError, SecretError) as exc:
+            log.error("%s: no cache key, running without the cache: %s", cfg.name, exc)
+            cache = None
+        accounts[cfg.name] = Account(cfg, journal, _on_change, cache)
 
     try:
         allowed = [pwd.getpwnam(name) for name in args.allow_user]

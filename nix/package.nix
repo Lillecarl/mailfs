@@ -27,6 +27,8 @@ python3Packages.buildPythonApplication (finalAttrs: {
     pyfuse3
     # password_secret_service: KeePassXC, GNOME Keyring over D-Bus.
     secretstorage
+    # The encrypted cache. Its SQLite is SQLCipher's, with FTS5 compiled in.
+    sqlcipher3
     trio
   ];
 

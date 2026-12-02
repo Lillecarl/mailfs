@@ -9,7 +9,10 @@
 Exactly one password backend per account; `secrets.py` lists them.
 
 Optional per account: `from` (default `user`), `imap_port` (993),
-`imap_tls` (tls), `smtp_port` (587), `smtp_tls` (starttls).
+`imap_tls` (tls), `smtp_port` (587), `smtp_tls` (starttls), `cache`
+(full | metadata | off, default full) and one `cache_key_*` backend, the
+same kinds as `password_*`. Without one, a random key file is generated
+beside the cache.
 """
 
 from __future__ import annotations
@@ -19,8 +22,9 @@ import tomllib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
+from .cache import CacheMode
 from .imap import Endpoint, TlsMode
-from .secrets import Secret, SecretError, parse_secret, read_secret
+from .secrets import Secret, SecretError, SecretUse, parse_secret, read_secret
 from .smtp import SmtpEndpoint
 
 if TYPE_CHECKING:
@@ -41,6 +45,8 @@ class AccountConfig:
     imap: Endpoint
     smtp: SmtpEndpoint
     secret: Secret
+    cache: CacheMode = CacheMode.FULL
+    cache_key: Secret | None = None
 
     async def password(self) -> str:
         try:
@@ -72,10 +78,18 @@ def _account(name: str, table: dict[str, object]) -> AccountConfig:
 
     if not ACCOUNT_NAME.match(name):
         raise ConfigError(f"account name {name!r} is not usable as a directory name")
+    where = f"accounts.{name}"
     try:
-        secret = parse_secret(f"accounts.{name}", table)
+        secret = parse_secret(where, table, SecretUse.PASSWORD)
+        cache_key = parse_secret(where, table, SecretUse.CACHE_KEY)
     except SecretError as exc:
         raise ConfigError(str(exc)) from exc
+    if secret is None:
+        raise ConfigError(f"{where}: set exactly one password_* backend")
+    try:
+        cache = CacheMode(text("cache", CacheMode.FULL.value))
+    except ValueError as exc:
+        raise ConfigError(f"{where}.cache: one of {[m.value for m in CacheMode]}") from exc
     user = text("user")
     return AccountConfig(
         name=name,
@@ -88,6 +102,8 @@ def _account(name: str, table: dict[str, object]) -> AccountConfig:
             tls("smtp_tls", TlsMode.STARTTLS),
         ),
         secret=secret,
+        cache=cache,
+        cache_key=cache_key,
     )
 
 

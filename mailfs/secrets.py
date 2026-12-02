@@ -30,11 +30,20 @@ class SecretError(ValueError):
 
 
 class SecretKind(StrEnum):
-    FILE = "password_file"
-    COMMAND = "password_command"
-    ENV = "password_env"
-    CREDENTIAL = "password_credential"
-    SECRET_SERVICE = "password_secret_service"
+    """The backend half of a config key: `password_file`, `cache_key_file`, ..."""
+
+    FILE = "file"
+    COMMAND = "command"
+    ENV = "env"
+    CREDENTIAL = "credential"
+    SECRET_SERVICE = "secret_service"
+
+
+class SecretUse(StrEnum):
+    """The secret half of a config key."""
+
+    PASSWORD = "password"
+    CACHE_KEY = "cache_key"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,34 +78,42 @@ def _first_line(text: str) -> str:
     return text.split("\n", 1)[0].rstrip("\r")
 
 
-def parse_secret(where: str, table: dict[str, object]) -> Secret:
-    """The one password backend a config table names."""
-    kinds = [k for k in SecretKind if k.value in table]
-    if len(kinds) != 1:
-        raise SecretError(f"{where}: set exactly one of {', '.join(k.value for k in SecretKind)}")
-    kind = kinds[0]
-    value = table[kind.value]
-    if kind is SecretKind.SECRET_SERVICE:
-        if (
-            not isinstance(value, dict)
-            or not value
-            or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+def parse_secret(
+    where: str, table: dict[str, object], use: SecretUse = SecretUse.PASSWORD
+) -> Secret | None:
+    """The backend a config table names for `use`; None when it names none.
+
+    More than one is an error. Whether none is an error is the caller's call.
+    """
+    keys = {f"{use}_{k}": k for k in SecretKind}
+    present = [key for key in keys if key in table]
+    if len(present) > 1:
+        raise SecretError(f"{where}: set exactly one of {', '.join(keys)}")
+    if not present:
+        return None
+    key = present[0]
+    value = table[key]
+    match keys[key], value:
+        case SecretKind.SECRET_SERVICE, dict() if value and all(
+            isinstance(k, str) and isinstance(v, str) for k, v in value.items()
         ):
-            raise SecretError(f"{where}.{kind.value}: a table of string attributes is required")
-        return SecretServiceSecret(tuple(sorted(value.items())))
-    if not isinstance(value, str) or not value:
-        raise SecretError(f"{where}.{kind.value}: a non-empty string is required")
-    match kind:
-        case SecretKind.FILE:
+            return SecretServiceSecret(tuple(sorted(value.items())))
+        case SecretKind.SECRET_SERVICE, _:
+            raise SecretError(f"{where}.{key}: a table of string attributes is required")
+        case _, str() if not value:
+            raise SecretError(f"{where}.{key}: a non-empty string is required")
+        case SecretKind.FILE, str():
             return FileSecret(value)
-        case SecretKind.COMMAND:
+        case SecretKind.COMMAND, str():
             return CommandSecret(value)
-        case SecretKind.ENV:
+        case SecretKind.ENV, str():
             return EnvSecret(value)
-        case SecretKind.CREDENTIAL:
-            if "/" in value or value in (".", ".."):
-                raise SecretError(f"{where}.{kind.value}: a credential name, not a path")
+        case SecretKind.CREDENTIAL, str() if "/" in value or value in (".", ".."):
+            raise SecretError(f"{where}.{key}: a credential name, not a path")
+        case SecretKind.CREDENTIAL, str():
             return CredentialSecret(value)
+        case _:
+            raise SecretError(f"{where}.{key}: a non-empty string is required")
 
 
 def _secret_service_lookup(attributes: dict[str, str]) -> str:
