@@ -97,7 +97,17 @@ async def test_starttls_submission() -> None:
     fake = FakeSmtp(server_ctx)
     await _run(fake, TlsMode.STARTTLS, client_ctx)
     verbs = [c.split(" ")[0] for c in fake.commands]
-    assert verbs == ["EHLO", "STARTTLS", "EHLO", "AUTH", "MAIL", "RCPT", "RCPT", "DATA", "QUIT"]
+    assert verbs == [
+        "EHLO",
+        "STARTTLS",
+        "EHLO",
+        "AUTH",
+        "MAIL",
+        "RCPT",
+        "RCPT",
+        "DATA",
+        "QUIT",
+    ]
     # receive_until drops the CRLF.CRLF terminator itself.
     assert fake.data == b"Subject: s\r\n\r\n..dot\r\nline"
 

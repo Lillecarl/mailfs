@@ -51,7 +51,8 @@ def compose(raw: bytes, *, default_from: str, now: float | None = None) -> Outgo
         raise ComposeError(f"no headers found: {msg.defects}")
 
     if "Content-Type" not in msg and not msg.is_multipart():
-        body = msg.get_payload(decode=True) or b""
+        payload = msg.get_payload(decode=True)
+        body = payload if isinstance(payload, bytes) else b""
         try:
             text = body.decode("utf-8")
         except UnicodeDecodeError as exc:

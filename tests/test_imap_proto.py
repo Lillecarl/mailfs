@@ -14,7 +14,12 @@ from mailfs.imap_proto import (
 
 def test_tagged_with_code() -> None:
     r = parse_response(b"a3 OK [READ-WRITE] SELECT completed")
-    assert (r.tag, r.kind, r.code, r.text) == ("a3", "OK", ["READ-WRITE"], "SELECT completed")
+    assert (r.tag, r.kind, r.code, r.text) == (
+        "a3",
+        "OK",
+        ["READ-WRITE"],
+        "SELECT completed",
+    )
 
 
 def test_untagged_code_with_list() -> None:

@@ -26,7 +26,7 @@ class Atom(str):
     __slots__ = ()
 
 
-type Value = Atom | str | bytes | int | None | list[Value]
+type Value = Atom | str | bytes | int | list[Value] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,7 +196,11 @@ def parse_response(raw: bytes) -> Response:
     tag = _word(c)
     if tag == CONTINUATION:
         c.skip_spaces()
-        return Response(tag=CONTINUATION, kind=CONTINUATION, text=c.rest().decode("utf-8", "replace"))
+        return Response(
+            tag=CONTINUATION,
+            kind=CONTINUATION,
+            text=c.rest().decode("utf-8", "replace"),
+        )
     first = _word(c)
     if tag != "*":
         kind = first.upper()
