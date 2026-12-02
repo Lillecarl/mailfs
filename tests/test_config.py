@@ -27,6 +27,22 @@ def test_defaults() -> None:
     assert cfg.address == "me@x.org"
     assert (cfg.imap.port, cfg.imap.tls) == (993, TlsMode.TLS)
     assert (cfg.smtp.port, cfg.smtp.tls) == (587, TlsMode.STARTTLS)
+    assert cfg.sieve is None
+
+
+def test_sieve() -> None:
+    (cfg,) = parse(_one(password_env="P", sieve=True))
+    assert cfg.sieve is not None
+    assert (cfg.sieve.host, cfg.sieve.port, cfg.sieve.tls) == (
+        "imap.x.org",
+        4190,
+        TlsMode.STARTTLS,
+    )
+    (cfg,) = parse(_one(password_env="P", sieve=True, sieve_host="s.x.org", sieve_tls="tls"))
+    assert cfg.sieve is not None
+    assert (cfg.sieve.host, cfg.sieve.tls) == ("s.x.org", TlsMode.TLS)
+    with pytest.raises(ConfigError, match="true or false"):
+        parse(_one(password_env="P", sieve="yes"))
 
 
 async def test_password_file_first_line(tmp_path: Path) -> None:

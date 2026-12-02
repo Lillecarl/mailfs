@@ -13,6 +13,10 @@ Optional per account: `from` (default `user`), `imap_port` (993),
 (full | metadata | off, default full) and one `cache_key_*` backend, the
 same kinds as `password_*`. Without one, a random key file is generated
 beside the cache.
+
+`sieve = true` shows the account's Sieve scripts under `.sieve/`, managed
+over ManageSieve: `sieve_host` (default `imap_host`), `sieve_port` (4190),
+`sieve_tls` (starttls).
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from typing import TYPE_CHECKING, Final
 
 from .cache import CacheMode
 from .imap import Endpoint, TlsMode
+from .managesieve import SieveEndpoint
 from .secrets import Secret, SecretError, SecretUse, parse_secret, read_secret
 from .smtp import SmtpEndpoint
 
@@ -47,6 +52,8 @@ class AccountConfig:
     secret: Secret
     cache: CacheMode = CacheMode.FULL
     cache_key: Secret | None = None
+    sieve: SieveEndpoint | None = None
+    """None: no `.sieve/` directory."""
 
     async def password(self) -> str:
         try:
@@ -91,6 +98,18 @@ def _account(name: str, table: dict[str, object]) -> AccountConfig:
     except ValueError as exc:
         raise ConfigError(f"{where}.cache: one of {[m.value for m in CacheMode]}") from exc
     user = text("user")
+    enabled = table.get("sieve", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"{where}.sieve: must be true or false")
+    sieve = (
+        SieveEndpoint(
+            text("sieve_host", text("imap_host")),
+            number("sieve_port", 4190),
+            tls("sieve_tls", TlsMode.STARTTLS),
+        )
+        if enabled
+        else None
+    )
     return AccountConfig(
         name=name,
         user=user,
@@ -104,6 +123,7 @@ def _account(name: str, table: dict[str, object]) -> AccountConfig:
         secret=secret,
         cache=cache,
         cache_key=cache_key,
+        sieve=sieve,
     )
 
 

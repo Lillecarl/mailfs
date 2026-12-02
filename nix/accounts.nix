@@ -138,6 +138,31 @@ in
           tls = "starttls";
           what = "SMTP submission";
         };
+        sieve = {
+          enable = lib.mkEnableOption ''
+            the account's Sieve filter scripts under `.sieve/` in the mount,
+            editable, checked by the server on every save, and dry-run against
+            stored mail. Needs a ManageSieve server (RFC 5804)'';
+          host = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "ManageSieve server host name. Defaults to the IMAP host.";
+          };
+          port = lib.mkOption {
+            type = lib.types.port;
+            default = 4190;
+            description = "ManageSieve server port.";
+          };
+          tls = lib.mkOption {
+            type = lib.types.enum [
+              "tls"
+              "starttls"
+              "plain"
+            ];
+            default = "starttls";
+            description = "How the ManageSieve connection is encrypted.";
+          };
+        };
         cache = lib.mkOption {
           type = lib.types.enum [
             "full"
@@ -171,6 +196,12 @@ in
         smtp_host = a.smtp.host;
         smtp_port = a.smtp.port;
         smtp_tls = a.smtp.tls;
+      }
+      // lib.optionalAttrs a.sieve.enable {
+        sieve = true;
+        sieve_host = a.sieve.host;
+        sieve_port = a.sieve.port;
+        sieve_tls = a.sieve.tls;
       }
       // lib.concatMapAttrs (prefix: use: secretToml prefix use name a) uses
     );
