@@ -1,0 +1,150 @@
+# mailfs
+
+IMAP accounts as a FUSE filesystem. Read mail with `cat` and `grep`, file
+it with `mv`, and send it by writing a file.
+
+```console
+$ mailfs ~/mail &
+$ ls ~/mail/work/INBOX
+000412_Lunch-tomorrow.eml  000413_Re-deploy-window.eml
+$ mv ~/mail/work/INBOX/000412_Lunch-tomorrow.eml ~/mail/work/Archive/
+$ cp reply.eml ~/mail/work/send/          # sent when the file is closed
+```
+
+## Layout
+
+One mount serves every account in the config.
+
+| Path | What it is |
+| --- | --- |
+| `<account>/<mailbox>/…/NNNNNN_Subject.eml` | One message, read-only. `NNNNNN` is the IMAP UID. |
+| `<account>/send/` | Write a message here to send it. |
+| `<account>/.mailfs/status` | JSON: connection, push, pause state, pending operations, errors. |
+| `<account>/.mailfs/ctl` | Write `pause`, `resume`, `commit`, `discard` or `sync`. |
+| `<account>/.mailfs/paused` | Present while paused. `touch` pauses; `rm` commits and resumes. |
+
+Operations:
+
+| Do this | IMAP does this |
+| --- | --- |
+| `mv INBOX/x Archive/` | `UID MOVE` |
+| `rm INBOX/x` | Move to Trash (`\Trash` special use) |
+| `rm Trash/x` | `\Deleted` and `UID EXPUNGE` of that one message |
+| `cp msg.eml Archive/` | `APPEND`, flagged `\Seen` |
+| `mkdir`, `mv dir`, `rmdir` | `CREATE`, `RENAME`, `DELETE` |
+| `setfattr -n user.mail.flags -v '\Seen \Flagged' x` | `UID STORE … FLAGS` |
+
+`getfattr -d` on a message also shows `user.mail.subject`, `user.mail.from`,
+`user.mail.uid` and `user.mail.mailbox`. Reading a message does not mark it
+`\Seen` (`BODY.PEEK`).
+
+A file name is derived from the UID and subject, so a rename inside one
+mailbox is refused.
+
+## Sending
+
+A file in `send/` is an RFC 5322 message. Write it by hand:
+
+```
+To: Alice <alice@example.org>, bob@example.org
+Cc: carol@example.org
+Bcc: archive@example.org
+Subject: Lunch?
+
+Plain text, UTF-8.
+```
+
+`From`, `Date` and `Message-ID` are filled in when absent. A body without a
+`Content-Type` is encoded as UTF-8 text. `Bcc` is removed from the copy sent
+and kept in the copy filed in Sent.
+
+The file is sent once, when it is closed after writing or when it is renamed
+into `send/`. If it cannot be sent, `close()` fails (`cp` reports it), and the
+file stays so you can see it. Remove it with `rm`. Write the message
+elsewhere and `cp` or `mv` it in: an editor that saves straight into `send/`
+sends on its first save.
+
+A name that starts with a dot is never acted on, in `send/` or in a mailbox.
+Editor swap files and rsync temporaries are therefore safe.
+
+## Paused mode ("dry run")
+
+While an account is paused, nothing that changes the server is sent. Each
+operation is recorded in a journal, and the mount shows the result as if it
+had run: moved messages appear in their new mailbox, uploads appear as
+`pending-NNNN.eml`, and queued mail appears in `send/`.
+
+```console
+$ touch ~/mail/work/.mailfs/paused        # or: echo pause > .mailfs/ctl
+$ mv ~/mail/work/INBOX/* ~/mail/work/Archive/
+$ cat ~/mail/work/.mailfs/status          # "pending": [...]
+$ rm ~/mail/work/.mailfs/paused           # commit, then resume
+$ echo discard > ~/mail/work/.mailfs/ctl  # or throw the journal away
+```
+
+`rm send/<name>` while paused cancels that one queued send. A commit replays
+operations in order and stops at the first failure; `status` shows it in
+`last_error`, and the rest stay queued. A send whose SMTP step succeeded is
+never queued again, even when filing it in Sent fails.
+
+The journal lives in `$XDG_STATE_HOME/mailfs/<account>/journal.json` (mode
+0600: it holds message bodies), so a pause survives a restart. `--paused`
+starts every account paused.
+
+## Push
+
+Each account holds two IMAP connections. One serves filesystem requests. The
+other runs `NOTIFY` (RFC 5465) for all personal mailboxes and IDLEs with no
+mailbox selected. The server pushes a `STATUS` line when a mailbox changes,
+and mailfs resyncs it with `QRESYNC`. Measured on Migadu: a message appended
+by another client was visible in the mount 0.9 s later.
+
+That watch connection deliberately selects nothing. On Migadu, IDLE and NOTIFY
+on a *selected* mailbox pushed nothing for it within 14 s. A server without
+NOTIFY falls back to IDLE on INBOX, and push then covers INBOX only.
+
+## Config
+
+`~/.config/mailfs/config.toml`:
+
+```toml
+[accounts.work]
+user = "me@example.org"
+password_command = "pass show mail/work"   # or: password_env = "WORK_PASSWORD"
+imap_host = "imap.example.org"
+smtp_host = "smtp.example.org"
+# from = "Me <me@example.org>"   default: user
+# imap_port = 993, imap_tls = "tls"        tls | starttls | plain
+# smtp_port = 587, smtp_tls = "starttls"
+```
+
+The account name becomes the directory name. Passwords never go in the file.
+
+## Building and running
+
+```console
+$ nix build --file . mailfs
+$ ./result/bin/mailfs ~/mail
+$ fusermount3 -u ~/mail
+```
+
+`nix build --file . checks` runs the unit suite, ruff and nixfmt. The suite
+covers the IMAP parser, the SMTP client against a loopback server with
+STARTTLS, the send format, the paused-mode view and the journal.
+
+An unprivileged mount needs a setuid `fusermount3`. On NixOS that is
+`/run/wrappers/bin/fusermount3` (`programs.fuse`). Without it, the mount fails
+with "Operation not permitted". A user and mount namespace also works:
+`unshare --user --map-root-user --mount mailfs ~/mail`, with the mount visible
+only inside that namespace.
+
+## Design notes
+
+- pyfuse3 runs on trio. The IMAP and SMTP clients are native anyio, because
+  aioimaplib and aiosmtplib are asyncio-only.
+- Every FUSE handler maps errors to an errno. An exception that escaped
+  would end `pyfuse3.main()` and leave a dead mount.
+- An IMAP command that is interrupted mid-flight marks its connection
+  broken. The keeper task then reconnects, instead of trying to resynchronise.
+- A mailbox called `send` or `.mailfs` is hidden by the directory of the same
+  name, with a warning in the log.
