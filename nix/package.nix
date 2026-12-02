@@ -25,6 +25,8 @@ python3Packages.buildPythonApplication (finalAttrs: {
   dependencies = with python3Packages; [
     anyio
     pyfuse3
+    # password_secret_service: KeePassXC, GNOME Keyring over D-Bus.
+    secretstorage
     trio
   ];
 

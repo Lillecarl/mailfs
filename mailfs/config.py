@@ -2,13 +2,11 @@
 
     [accounts.work]
     user = "me@example.org"
-    password_file = "/run/secrets/mail-work"
+    password_credential = "work"
     imap_host = "imap.example.org"
     smtp_host = "smtp.example.org"
 
-Exactly one password source per account: `password_file` (first line of a
-file, as sops-nix and agenix write them), `password_command` (first line of
-its output) or `password_env` (an environment variable).
+Exactly one password backend per account; `secrets.py` lists them.
 
 Optional per account: `from` (default `user`), `imap_port` (993),
 `imap_tls` (tls), `smtp_port` (587), `smtp_tls` (starttls).
@@ -16,16 +14,13 @@ Optional per account: `from` (default `user`), `imap_port` (993),
 
 from __future__ import annotations
 
-import os
 import re
 import tomllib
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
-import anyio
-
 from .imap import Endpoint, TlsMode
+from .secrets import Secret, SecretError, parse_secret, read_secret
 from .smtp import SmtpEndpoint
 
 if TYPE_CHECKING:
@@ -38,16 +33,6 @@ class ConfigError(ValueError):
     pass
 
 
-class PasswordSource(StrEnum):
-    FILE = "password_file"
-    COMMAND = "password_command"
-    ENV = "password_env"
-
-
-def _first_line(text: str) -> str:
-    return text.split("\n", 1)[0].rstrip("\r")
-
-
 @dataclass(frozen=True, slots=True)
 class AccountConfig:
     name: str
@@ -55,22 +40,13 @@ class AccountConfig:
     address: str
     imap: Endpoint
     smtp: SmtpEndpoint
-    password_source: PasswordSource
-    password_ref: str
-    """The path, command or variable name, depending on `password_source`."""
+    secret: Secret
 
     async def password(self) -> str:
-        match self.password_source:
-            case PasswordSource.FILE:
-                value = _first_line(await anyio.Path(self.password_ref).read_text())
-            case PasswordSource.COMMAND:
-                result = await anyio.run_process(["sh", "-c", self.password_ref])
-                value = _first_line(result.stdout.decode())
-            case PasswordSource.ENV:
-                value = os.environ.get(self.password_ref, "")
-        if not value:
-            raise ConfigError(f"{self.name}: {self.password_source} gave an empty password")
-        return value
+        try:
+            return await read_secret(self.secret)
+        except SecretError as exc:
+            raise ConfigError(f"{self.name}: {exc}") from exc
 
 
 def _account(name: str, table: dict[str, object]) -> AccountConfig:
@@ -96,12 +72,10 @@ def _account(name: str, table: dict[str, object]) -> AccountConfig:
 
     if not ACCOUNT_NAME.match(name):
         raise ConfigError(f"account name {name!r} is not usable as a directory name")
-    sources = [s for s in PasswordSource if s.value in table]
-    if len(sources) != 1:
-        raise ConfigError(
-            f"accounts.{name}: set exactly one of {', '.join(s.value for s in PasswordSource)}"
-        )
-    source = sources[0]
+    try:
+        secret = parse_secret(f"accounts.{name}", table)
+    except SecretError as exc:
+        raise ConfigError(str(exc)) from exc
     user = text("user")
     return AccountConfig(
         name=name,
@@ -113,8 +87,7 @@ def _account(name: str, table: dict[str, object]) -> AccountConfig:
             number("smtp_port", 587),
             tls("smtp_tls", TlsMode.STARTTLS),
         ),
-        password_source=source,
-        password_ref=text(source.value),
+        secret=secret,
     )
 
 

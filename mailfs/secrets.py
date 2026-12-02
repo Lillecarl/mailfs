@@ -1,0 +1,143 @@
+"""Where an account's password comes from. One backend per account.
+
+    password_file           first line of a file (sops-nix, agenix)
+    password_command        first line of a command's output (pass, rbw)
+    password_env            an environment variable
+    password_credential     a systemd credential: $CREDENTIALS_DIRECTORY/<name>
+    password_secret_service a Secret Service item (KeePassXC, GNOME Keyring),
+                            found by its attributes
+
+Isolation is not the backend's job. A secret mailfs can read, every process
+with mailfs's uid can read too. The NixOS module runs mailfs under its own uid
+and hands it a credential, which is what keeps the password from the user's
+other processes.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from dataclasses import dataclass
+from enum import StrEnum
+
+import anyio
+import secretstorage
+import secretstorage.exceptions
+
+
+class SecretError(ValueError):
+    pass
+
+
+class SecretKind(StrEnum):
+    FILE = "password_file"
+    COMMAND = "password_command"
+    ENV = "password_env"
+    CREDENTIAL = "password_credential"
+    SECRET_SERVICE = "password_secret_service"
+
+
+@dataclass(frozen=True, slots=True)
+class FileSecret:
+    path: str
+
+
+@dataclass(frozen=True, slots=True)
+class CommandSecret:
+    command: str
+
+
+@dataclass(frozen=True, slots=True)
+class EnvSecret:
+    variable: str
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialSecret:
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class SecretServiceSecret:
+    attributes: tuple[tuple[str, str], ...]
+
+
+type Secret = FileSecret | CommandSecret | EnvSecret | CredentialSecret | SecretServiceSecret
+
+
+def _first_line(text: str) -> str:
+    return text.split("\n", 1)[0].rstrip("\r")
+
+
+def parse_secret(where: str, table: dict[str, object]) -> Secret:
+    """The one password backend a config table names."""
+    kinds = [k for k in SecretKind if k.value in table]
+    if len(kinds) != 1:
+        raise SecretError(f"{where}: set exactly one of {', '.join(k.value for k in SecretKind)}")
+    kind = kinds[0]
+    value = table[kind.value]
+    if kind is SecretKind.SECRET_SERVICE:
+        if (
+            not isinstance(value, dict)
+            or not value
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+        ):
+            raise SecretError(f"{where}.{kind.value}: a table of string attributes is required")
+        return SecretServiceSecret(tuple(sorted(value.items())))
+    if not isinstance(value, str) or not value:
+        raise SecretError(f"{where}.{kind.value}: a non-empty string is required")
+    match kind:
+        case SecretKind.FILE:
+            return FileSecret(value)
+        case SecretKind.COMMAND:
+            return CommandSecret(value)
+        case SecretKind.ENV:
+            return EnvSecret(value)
+        case SecretKind.CREDENTIAL:
+            if "/" in value or value in (".", ".."):
+                raise SecretError(f"{where}.{kind.value}: a credential name, not a path")
+            return CredentialSecret(value)
+
+
+def _secret_service_lookup(attributes: dict[str, str]) -> str:
+    connection = secretstorage.dbus_init()
+    try:
+        for item in secretstorage.search_items(connection, attributes):
+            if item.is_locked():
+                # Asks the user through the keyring's own prompt.
+                item.unlock()
+            return _first_line(item.get_secret().decode())
+    finally:
+        connection.close()
+    raise SecretError(f"no Secret Service item has the attributes {attributes}")
+
+
+async def read_secret(secret: Secret) -> str:
+    try:
+        match secret:
+            case FileSecret(path=path):
+                value = _first_line(await anyio.Path(path).read_text())
+            case CommandSecret(command=command):
+                result = await anyio.run_process(["sh", "-c", command])
+                value = _first_line(result.stdout.decode())
+            case EnvSecret(variable=variable):
+                value = os.environ.get(variable, "")
+            case CredentialSecret(name=name):
+                directory = os.environ.get("CREDENTIALS_DIRECTORY")
+                if not directory:
+                    raise SecretError(
+                        f"credential {name!r}: $CREDENTIALS_DIRECTORY is unset; "
+                        "systemd sets it for a unit with LoadCredential="
+                    )
+                value = _first_line(await (anyio.Path(directory) / name).read_text())
+            case SecretServiceSecret(attributes=attributes):
+                value = await anyio.to_thread.run_sync(_secret_service_lookup, dict(attributes))
+    except subprocess.CalledProcessError as exc:
+        raise SecretError(f"password command exited {exc.returncode}") from exc
+    except OSError as exc:
+        raise SecretError(str(exc)) from exc
+    except secretstorage.exceptions.SecretStorageException as exc:
+        raise SecretError(f"Secret Service: {exc}") from exc
+    if not value:
+        raise SecretError("the password is empty")
+    return value
