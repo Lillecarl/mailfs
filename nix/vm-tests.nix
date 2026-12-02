@@ -26,6 +26,14 @@ in
       script = ../tests/vm/isolation.py;
       after = [ "boot" ];
     };
+    phases.offline = {
+      script = ../tests/vm/offline.py;
+      after = [ "isolation" ];
+    };
+    phases.crash = {
+      script = ../tests/vm/crash.py;
+      after = [ "offline" ];
+    };
     nodes.machine =
       { config, pkgs, ... }:
       {
@@ -83,10 +91,9 @@ in
             passwordCredentialFile = secret;
           };
         };
-        systemd.services.mailfs = {
-          wants = [ "dovecot.service" ];
-          after = [ "dovecot.service" ];
-        };
+        # Ordering only, no `wants`: the offline phase starts mailfs with
+        # Dovecot stopped, and a `wants` would start Dovecot with it.
+        systemd.services.mailfs.after = [ "dovecot.service" ];
 
         environment.systemPackages = [ config.services.dovecot2.package ];
       };

@@ -67,4 +67,5 @@ async def test(vms: Machines) -> None:
             raise AssertionError(f"alice: {check}: {refused.stderr!r}")
 
     await vm.succeed("systemctl stop mailfs.service")
-    await vm.fail(f"mountpoint -q {MOUNT.rsplit('/', 1)[0]}")
+    # Not `mountpoint`: mailfs refuses root's stat, so it fails for a live mount.
+    await vm.fail(f"grep -q ' {MOUNT.rsplit('/', 1)[0]} fuse ' /proc/mounts")
