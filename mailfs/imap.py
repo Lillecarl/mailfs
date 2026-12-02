@@ -103,6 +103,12 @@ class Connection:
         self.enabled: frozenset[str] = frozenset()
         self.selected: str | None = None
         self.on_unsolicited: Callable[[Response], None] | None = None
+        self.scope: anyio.CancelScope | None = None
+
+    def abort(self) -> None:
+        """End the `connect()` block that owns this connection."""
+        if self.scope is not None:
+            self.scope.cancel()
 
     # Reading -----------------------------------------------------------
 
@@ -119,8 +125,15 @@ class Connection:
                     response = parse_response(bytes(raw))
                     log.debug("S: %s", _preview(bytes(raw)))
                     await self._send.send(response)
-        except (anyio.EndOfStream, anyio.IncompleteRead, anyio.BrokenResourceError, OSError) as exc:
+        except (
+            anyio.EndOfStream,
+            anyio.IncompleteRead,
+            anyio.BrokenResourceError,
+            OSError,
+        ) as exc:
             log.debug("reader stopped: %r", exc)
+        finally:
+            self.abort()
 
     async def _next(self) -> Response:
         try:
@@ -185,7 +198,13 @@ class Connection:
                     raise CommandFailed(name, r)
                 return result
             result.untagged.append(r)
-            if r.tag is None and r.kind not in ("FETCH", "LIST", "STATUS", "ESEARCH", "SEARCH"):
+            if r.tag is None and r.kind not in (
+                "FETCH",
+                "LIST",
+                "STATUS",
+                "ESEARCH",
+                "SEARCH",
+            ):
                 self._unsolicited(r)
 
     async def _await_continuation(self, tag: str, result: Result) -> None:
@@ -198,7 +217,12 @@ class Connection:
                 raise CommandFailed("literal", r)
             result.untagged.append(r)
 
-    async def idle(self, on_response: Callable[[Response], None], *, until: anyio.Event | None = None) -> None:
+    async def idle(
+        self,
+        on_response: Callable[[Response], None],
+        *,
+        until: anyio.Event | None = None,
+    ) -> None:
         """IDLE until IDLE_REFRESH passes or `until` is set, feeding `on_response`."""
         async with self._lock:
             if self.broken:
@@ -298,7 +322,11 @@ async def _open_stream(endpoint: Endpoint) -> ByteStream:
     context = endpoint.ssl_context or ssl.create_default_context()
     if endpoint.tls is TlsMode.TLS:
         return await anyio.connect_tcp(
-            endpoint.host, endpoint.port, tls=True, ssl_context=context, tls_standard_compatible=False
+            endpoint.host,
+            endpoint.port,
+            tls=True,
+            ssl_context=context,
+            tls_standard_compatible=False,
         )
     stream = await anyio.connect_tcp(endpoint.host, endpoint.port)
     if endpoint.tls is TlsMode.STARTTLS:
@@ -310,7 +338,10 @@ async def _open_stream(endpoint: Endpoint) -> ByteStream:
         if not line.startswith(b"s1 OK"):
             raise ImapError(f"STARTTLS refused: {line!r}")
         return await TLSStream.wrap(
-            stream, hostname=endpoint.host, ssl_context=context, standard_compatible=False
+            stream,
+            hostname=endpoint.host,
+            ssl_context=context,
+            standard_compatible=False,
         )
     return stream
 
@@ -320,8 +351,13 @@ async def connect(endpoint: Endpoint, user: str, password: str) -> AsyncIterator
     """A logged-in connection, closed on exit."""
     with anyio.fail_after(COMMAND_TIMEOUT):
         stream = await _open_stream(endpoint)
+    # Raised after the task group closes, so callers see the exception itself
+    # and not trio's ExceptionGroup around it.
+    failure: Exception | None = None
+    yielded = False
     async with stream, anyio.create_task_group() as tg:
         conn = Connection(stream)
+        conn.scope = tg.cancel_scope
         buffered = BufferedByteReceiveStream(stream)
         tg.start_soon(conn._reader, buffered)
         try:
@@ -330,7 +366,14 @@ async def connect(endpoint: Endpoint, user: str, password: str) -> AsyncIterator
                 if greeting.kind == "BYE":
                     raise ConnectionLost(f"server refused: {greeting.text}")
             await conn.login(user, password)
+            yielded = True
             yield conn
             await conn.logout()
+        except Exception as exc:
+            failure = exc
         finally:
             tg.cancel_scope.cancel()
+    if failure is not None:
+        raise failure
+    if not yielded:
+        raise ConnectionLost("connection closed before login finished")
