@@ -133,6 +133,13 @@ def _guard[**P, R](
 ) -> Callable[Concatenate[MailFs, P], Awaitable[R]]:
     @functools.wraps(fn)
     async def wrapper(self: MailFs, *args: P.args, **kwargs: P.kwargs) -> R:
+        # Every request that names its caller passes here. read, write and
+        # readdir name none, but they need a handle that open/opendir, which
+        # do, handed out.
+        if self.allowed_uids is not None:
+            ctx = next((a for a in args if isinstance(a, pyfuse3.RequestContext)), None)
+            if ctx is not None and ctx.uid not in self.allowed_uids:
+                raise pyfuse3.FUSEError(errno.EACCES)
         try:
             return await fn(self, *args, **kwargs)
         except pyfuse3.FUSEError:
@@ -175,17 +182,27 @@ class MailFs(pyfuse3.Operations):
     supports_dot_lookup = False
     enable_writeback_cache = False
 
-    def __init__(self, accounts: dict[str, Account]) -> None:
+    def __init__(
+        self,
+        accounts: dict[str, Account],
+        *,
+        allowed_uids: frozenset[int] | None = None,
+        owner: tuple[int, int] | None = None,
+    ) -> None:
+        """`allowed_uids`: who may use a mount made with allow_other; None for
+        a plain mount, which the kernel already keeps to its owner.
+        `owner`: the uid and gid files show, so `ls -l` names the user and
+        not the service account mailfs runs as."""
         super().__init__()
         self.accounts = accounts
+        self.allowed_uids = allowed_uids
         self.inodes = InodeTable()
         self._handles: dict[int, Handle] = {}
         self._dirs: dict[int, list[tuple[str, Key]]] = {}
         self._fh = 0
         self._uploads: dict[Key, Upload] = {}
         self._sizes: dict[MessageRef, int] = {}
-        self._uid = os.getuid()
-        self._gid = os.getgid()
+        self._uid, self._gid = owner or (os.getuid(), os.getgid())
         self._started = time.time()
 
     # Resolution -----------------------------------------------------------

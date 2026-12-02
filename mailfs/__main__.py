@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import pwd
 import signal
 import sys
 from pathlib import Path
@@ -59,7 +60,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="start every account paused: changes are recorded, not sent",
     )
     ap.add_argument(
-        "--allow-other", action="store_true", help="needs user_allow_other in fuse.conf"
+        "--allow-user",
+        action="append",
+        default=[],
+        metavar="USER",
+        help="let USER use the mount, refusing everyone else; repeatable. For mailfs "
+        "running as its own user. Mounts with allow_other (user_allow_other in "
+        "fuse.conf), and files show the first USER as owner",
     )
     ap.add_argument(
         "--debug",
@@ -92,12 +99,23 @@ async def run(args: argparse.Namespace) -> int:
             log.warning("%s: paused, %d op(s) pending", cfg.name, len(journal.ops))
         accounts[cfg.name] = Account(cfg, journal, _on_change)
 
-    fs = MailFs(accounts)
+    try:
+        allowed = [pwd.getpwnam(name) for name in args.allow_user]
+    except KeyError as exc:
+        log.error("--allow-user: no such user %s", exc)
+        return 1
     options = set(pyfuse3.default_options)
     options.add("fsname=mailfs")
     options.discard("default_permissions")
-    if args.allow_other:
+    if allowed:
         options.add("allow_other")
+        fs = MailFs(
+            accounts,
+            allowed_uids=frozenset(p.pw_uid for p in allowed),
+            owner=(allowed[0].pw_uid, allowed[0].pw_gid),
+        )
+    else:
+        fs = MailFs(accounts)
 
     async def supervise(acct: Account) -> None:
         # Account.run supervises its own loops; this is the last line, so an
