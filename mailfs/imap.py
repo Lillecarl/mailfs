@@ -25,6 +25,7 @@ from anyio.streams.tls import TLSStream
 from .imap_proto import (
     CONTINUATION,
     LITERAL_TAIL,
+    ParseError,
     Response,
     parse_response,
     quote,
@@ -54,7 +55,8 @@ class ImapError(Exception):
 
 class CommandFailed(ImapError):
     def __init__(self, command: str, status: Response) -> None:
-        super().__init__(f"{command}: {status.kind} {status.text}")
+        code = f"[{' '.join(str(v) for v in status.code)}] " if status.code else ""
+        super().__init__(f"{command}: {status.kind} {code}{status.text}")
         self.status = status
 
 
@@ -132,6 +134,10 @@ class Connection:
             OSError,
         ) as exc:
             log.debug("reader stopped: %r", exc)
+        except (ParseError, anyio.DelimiterNotFound) as exc:
+            # Unparseable means the stream position is unknown; nothing after it
+            # can be trusted. Consumers see ConnectionLost and the owner reconnects.
+            log.warning("IMAP protocol error, dropping the connection: %s", exc)
         finally:
             self.abort()
 
@@ -174,7 +180,12 @@ class Connection:
         tag = next(self._tags)
         self._pending_tag = tag
         non_sync = "LITERAL+" in self.capabilities
-        name = " ".join(p for p in parts if not isinstance(p, Literal))
+        # Error messages reach logs and .mailfs/status; arguments of a login never do.
+        first = parts[0] if parts and isinstance(parts[0], str) else ""
+        if first.upper() in ("LOGIN", "AUTHENTICATE"):
+            name = first
+        else:
+            name = " ".join(p for p in parts if not isinstance(p, Literal))
         chunk = bytearray(tag.encode())
         result = Result(status=Response(tag=tag, kind="BAD"))
         for part in parts:
@@ -217,13 +228,12 @@ class Connection:
                 raise CommandFailed("literal", r)
             result.untagged.append(r)
 
-    async def idle(
-        self,
-        on_response: Callable[[Response], None],
-        *,
-        until: anyio.Event | None = None,
-    ) -> None:
-        """IDLE until IDLE_REFRESH passes or `until` is set, feeding `on_response`."""
+    async def idle(self, on_response: Callable[[Response], None]) -> None:
+        """IDLE until IDLE_REFRESH passes, feeding `on_response`.
+
+        No task group in here: trio would wrap a ConnectionLost raised in its
+        body into an ExceptionGroup, and callers catch the plain exception.
+        """
         async with self._lock:
             if self.broken:
                 raise ConnectionLost("an earlier command was interrupted")
@@ -236,22 +246,13 @@ class Connection:
                         self._pending_tag = None
                         raise CommandFailed("IDLE", r)
                     on_response(r)
-            async with anyio.create_task_group() as tg:
-
-                async def _stop_on(event: anyio.Event) -> None:
-                    await event.wait()
-                    tg.cancel_scope.cancel()
-
-                if until is not None:
-                    tg.start_soon(_stop_on, until)
-                with anyio.move_on_after(IDLE_REFRESH):
-                    while True:
-                        r = await self._next()
-                        if r.tag == tag:
-                            self._pending_tag = None
-                            raise CommandFailed("IDLE", r)
-                        on_response(r)
-                tg.cancel_scope.cancel()
+            with anyio.move_on_after(IDLE_REFRESH):
+                while True:
+                    r = await self._next()
+                    if r.tag == tag:
+                        self._pending_tag = None
+                        raise CommandFailed("IDLE", r)
+                    on_response(r)
             with anyio.fail_after(COMMAND_TIMEOUT):
                 await self._write(b"DONE\r\n")
                 while (r := await self._next()).tag != tag:
