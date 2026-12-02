@@ -110,7 +110,7 @@ NOTIFY falls back to IDLE on INBOX, and push then covers INBOX only.
 ```toml
 [accounts.work]
 user = "me@example.org"
-password_command = "pass show mail/work"   # or: password_env = "WORK_PASSWORD"
+password_file = "/run/secrets/mail-work"
 imap_host = "imap.example.org"
 smtp_host = "smtp.example.org"
 # from = "Me <me@example.org>"   default: user
@@ -119,6 +119,47 @@ smtp_host = "smtp.example.org"
 ```
 
 The account name becomes the directory name. Passwords never go in the file.
+Set exactly one password source per account:
+
+- `password_file`: the first line of a file, as sops-nix and agenix write them;
+- `password_command`: the first line of a shell command's output;
+- `password_env`: an environment variable.
+
+## NixOS and home-manager
+
+The NixOS module only makes unprivileged mounts possible: it enables the
+setuid `fusermount3` (`programs.fuse`) and installs the package. Accounts
+live in the home-manager module, which writes the config and runs a systemd
+user service.
+
+```nix
+# NixOS
+imports = [ mailfs.nixosModules.default ];   # or (import mailfs { }).nixosModule
+programs.mailfs.enable = true;
+
+# home-manager
+imports = [ mailfs.homeModules.default ];    # or (import mailfs { }).homeModule
+sops.secrets."mail/work" = { };
+services.mailfs = {
+  enable = true;
+  # mountPoint = "${config.home.homeDirectory}/mail";
+  # paused = true;                          # start every account paused
+  accounts.work = {
+    user = "me@example.org";
+    imap.host = "imap.example.org";
+    smtp.host = "smtp.example.org";         # smtp.port = 587; smtp.tls = "starttls";
+    passwordFile = config.sops.secrets."mail/work".path;
+  };
+};
+```
+
+`passwordFile` is a string on purpose. A Nix path would copy the secret into
+the world-readable store. Set either `passwordFile` or `passwordCommand`; the
+module asserts exactly one.
+
+The service clears a stale mount before it starts and after it stops.
+`systemctl --user stop mailfs` unmounts cleanly, because mailfs handles
+SIGTERM.
 
 ## Building and running
 
@@ -128,15 +169,19 @@ $ ./result/bin/mailfs ~/mail
 $ fusermount3 -u ~/mail
 ```
 
-`nix build --file . checks` runs the unit suite, ruff and nixfmt. The suite
-covers the IMAP parser, the SMTP client against a loopback server with
-STARTTLS, the send format, the paused-mode view and the journal.
+`nix build --file . checks` runs:
 
-An unprivileged mount needs a setuid `fusermount3`. On NixOS that is
-`/run/wrappers/bin/fusermount3` (`programs.fuse`). Without it, the mount fails
-with "Operation not permitted". A user and mount namespace also works:
-`unshare --user --map-root-user --mount mailfs ~/mail`, with the mount visible
-only inside that namespace.
+- the unit suite: the IMAP parser and connection against a loopback fake
+  server, the SMTP client with STARTTLS, the send format, the config, the
+  paused-mode view and the journal;
+- ruff and nixfmt;
+- evaluation checks of both modules.
+
+An unprivileged mount needs a setuid `fusermount3`. The NixOS module provides
+it. Without it, mailfs exits with a one-line error naming it. A user and mount
+namespace also works without setuid:
+`unshare --user --map-root-user --mount mailfs ~/mail`. The mount is then
+visible only inside that namespace.
 
 ## Design notes
 
