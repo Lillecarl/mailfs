@@ -30,9 +30,34 @@ let
       };
     };
 
+  # Two secrets per account use the same backends: the password, and the key
+  # of the encrypted cache. `credential` is the systemd credential name.
+  uses = {
+    password = {
+      toml = "password";
+      what = "the password";
+      credential = name: name;
+      required = true;
+    };
+    cacheKey = {
+      toml = "cache_key";
+      what = "the cache key";
+      credential = name: "${name}-cache-key";
+      required = false;
+    };
+  };
+
+  backends = [
+    "File"
+    "Command"
+    "CredentialFile"
+    "CredentialEncryptedFile"
+    "SecretService"
+  ];
+
   # Every path option is a string, never a Nix path: a path would copy the
   # secret into the world-readable store.
-  secretOption =
+  pathOption =
     description: example:
     lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -40,13 +65,52 @@ let
       inherit description example;
     };
 
-  passwordOptions = [
-    "passwordFile"
-    "passwordCommand"
-    "passwordCredentialFile"
-    "passwordCredentialEncryptedFile"
-    "passwordSecretService"
-  ];
+  secretOptions = prefix: use: name: {
+    "${prefix}File" =
+      pathOption "Path of a file whose first line is ${use.what}, read by mailfs itself." (
+        lib.literalExpression ''config.sops.secrets."mail/${name}".path''
+      );
+    "${prefix}Command" =
+      pathOption "Shell command whose first output line is ${use.what}." "pass show mail/${name}";
+    "${prefix}CredentialFile" = pathOption ''
+      Path of a file whose first line is ${use.what}, handed to mailfs as a
+      systemd credential (LoadCredential=). systemd reads it as root and
+      gives mailfs a private copy, so under the NixOS service the file can
+      stay readable by root alone.
+    '' "/run/secrets/mail-${name}";
+    "${prefix}CredentialEncryptedFile" = pathOption ''
+      Path of a `systemd-creds encrypt` blob holding ${use.what}
+      (LoadCredentialEncrypted=), sealed to this host or its TPM. Safe to keep
+      anywhere, the Nix store excepted.
+    '' "/etc/credstore.encrypted/mail-${name}";
+    "${prefix}SecretService" = lib.mkOption {
+      type = lib.types.nullOr (lib.types.attrsOf lib.types.str);
+      default = null;
+      example = {
+        service = "mailfs";
+        account = name;
+      };
+      description = ''
+        Attributes of a Secret Service item (KeePassXC, GNOME Keyring) holding
+        ${use.what}, read over the session bus. home-manager only: a system
+        service has no session bus.
+      '';
+    };
+  };
+
+  secretToml =
+    prefix: use: name: a:
+    let
+      credential = a."${prefix}CredentialFile" != null || a."${prefix}CredentialEncryptedFile" != null;
+    in
+    {
+      "${use.toml}_file" = a."${prefix}File";
+      "${use.toml}_command" = a."${prefix}Command";
+      "${use.toml}_secret_service" = a."${prefix}SecretService";
+      "${use.toml}_credential" = if credential then use.credential name else null;
+    };
+
+  setBackends = prefix: a: lib.filter (b: a."${prefix}${b}" != null) backends;
 in
 {
   module =
@@ -74,36 +138,23 @@ in
           tls = "starttls";
           what = "SMTP submission";
         };
-
-        passwordFile = secretOption "Path of a file whose first line is the password, read by mailfs itself." (
-          lib.literalExpression ''config.sops.secrets."mail/${name}".path''
-        );
-        passwordCommand = secretOption "Shell command whose first output line is the password." "pass show mail/${name}";
-        passwordCredentialFile = secretOption ''
-          Path of a file whose first line is the password, handed to mailfs as a
-          systemd credential (LoadCredential=). systemd reads it as root and
-          gives mailfs a private copy, so under the NixOS service the file can
-          stay readable by root alone.
-        '' "/run/secrets/mail-${name}";
-        passwordCredentialEncryptedFile = secretOption ''
-          Path of a `systemd-creds encrypt` blob (LoadCredentialEncrypted=),
-          sealed to this host or its TPM. Safe to keep anywhere, the Nix store
-          excepted.
-        '' "/etc/credstore.encrypted/mail-${name}";
-        passwordSecretService = lib.mkOption {
-          type = lib.types.nullOr (lib.types.attrsOf lib.types.str);
-          default = null;
-          example = {
-            service = "mailfs";
-            account = name;
-          };
+        cache = lib.mkOption {
+          type = lib.types.enum [
+            "full"
+            "metadata"
+            "off"
+          ];
+          default = "full";
           description = ''
-            Attributes of a Secret Service item (KeePassXC, GNOME Keyring),
-            read over the session bus. home-manager only: a system service has
-            no session bus.
+            The encrypted local cache. `full` keeps every message body,
+            prefetched in the background; `metadata` keeps listings, so they
+            survive restarts and work offline, and fetches bodies on open.
+            Without a cacheKey* option, mailfs generates a key file beside the
+            cache.
           '';
         };
-      };
+      }
+      // lib.concatMapAttrs (prefix: use: secretOptions prefix use name) uses;
     };
 
   /**
@@ -111,43 +162,71 @@ in
   */
   toToml =
     name: a:
-    lib.filterAttrs (_: v: v != null) {
-      inherit (a) user from;
-      imap_host = a.imap.host;
-      imap_port = a.imap.port;
-      imap_tls = a.imap.tls;
-      smtp_host = a.smtp.host;
-      smtp_port = a.smtp.port;
-      smtp_tls = a.smtp.tls;
-      password_file = a.passwordFile;
-      password_command = a.passwordCommand;
-      password_secret_service = a.passwordSecretService;
-      password_credential =
-        if a.passwordCredentialFile != null || a.passwordCredentialEncryptedFile != null then
-          name
-        else
-          null;
+    lib.filterAttrs (_: v: v != null) (
+      {
+        inherit (a) user from cache;
+        imap_host = a.imap.host;
+        imap_port = a.imap.port;
+        imap_tls = a.imap.tls;
+        smtp_host = a.smtp.host;
+        smtp_port = a.smtp.port;
+        smtp_tls = a.smtp.tls;
+      }
+      // lib.concatMapAttrs (prefix: use: secretToml prefix use name a) uses
+    );
+
+  /**
+    systemd service settings that load every account's credentials.
+  */
+  credentials =
+    accounts:
+    let
+      load =
+        suffix:
+        lib.concatLists (
+          lib.mapAttrsToList (
+            name: a:
+            lib.concatLists (
+              lib.mapAttrsToList (
+                prefix: use:
+                lib.optional (a."${prefix}${suffix}" != null) "${use.credential name}:${a."${prefix}${suffix}"}"
+              ) uses
+            )
+          ) accounts
+        );
+    in
+    {
+      LoadCredential = load "CredentialFile";
+      LoadCredentialEncrypted = load "CredentialEncryptedFile";
     };
 
   /**
-    systemd service settings that load each account's credential, by account name.
-  */
-  credentials = accounts: {
-    LoadCredential = lib.mapAttrsToList (n: a: "${n}:${a.passwordCredentialFile}") (
-      lib.filterAttrs (_: a: a.passwordCredentialFile != null) accounts
-    );
-    LoadCredentialEncrypted = lib.mapAttrsToList (n: a: "${n}:${a.passwordCredentialEncryptedFile}") (
-      lib.filterAttrs (_: a: a.passwordCredentialEncryptedFile != null) accounts
-    );
-  };
-
-  /**
-    One assertion per account: exactly one password backend.
+    Per account: exactly one password backend, at most one cache key backend.
   */
   assertions =
     prefix: accounts:
-    lib.mapAttrsToList (name: a: {
-      assertion = lib.length (lib.filter (o: a.${o} != null) passwordOptions) == 1;
-      message = "${prefix}.accounts.${name}: set exactly one of ${lib.concatStringsSep ", " passwordOptions}.";
-    }) accounts;
+    lib.concatLists (
+      lib.mapAttrsToList (
+        name: a:
+        lib.mapAttrsToList (
+          option: use:
+          let
+            n = lib.length (setBackends option a);
+            choices = lib.concatMapStringsSep ", " (b: "${option}${b}") backends;
+          in
+          {
+            assertion = if use.required then n == 1 else n <= 1;
+            message = "${prefix}.accounts.${name}: set ${
+              if use.required then "exactly" else "at most"
+            } one of ${choices}.";
+          }
+        ) uses
+      ) accounts
+    );
+
+  /**
+    Option names of the backends that need a session bus, for the NixOS
+    service to refuse.
+  */
+  sessionBusOptions = lib.mapAttrsToList (prefix: _: "${prefix}SecretService") uses;
 }

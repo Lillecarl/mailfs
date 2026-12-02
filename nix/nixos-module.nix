@@ -99,10 +99,15 @@ in
         }
       ]
       ++ accounts.assertions "services.mailfs" cfg.accounts
-      ++ lib.mapAttrsToList (name: a: {
-        assertion = a.passwordSecretService == null;
-        message = "services.mailfs.accounts.${name}: passwordSecretService needs a session bus; a system service has none.";
-      }) cfg.accounts;
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          name: a:
+          map (option: {
+            assertion = a.${option} == null;
+            message = "services.mailfs.accounts.${name}: ${option} needs a session bus; a system service has none.";
+          }) accounts.sessionBusOptions
+        ) cfg.accounts
+      );
 
       # allow_other lets the allowed users in; mailfs itself refuses the rest.
       programs.fuse = {
