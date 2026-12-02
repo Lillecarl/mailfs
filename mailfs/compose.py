@@ -12,20 +12,70 @@ From, Date and Message-ID are filled in when absent. A body without a
 Content-Type is taken as UTF-8 plain text and encoded properly. Bcc is a
 recipient list and is dropped from what goes on the wire; the copy kept in
 Sent carries it, as mail clients do.
+
+A header with an empty value is dropped, and so are the `# mailfs:` guidance
+lines at the top of the body, so a filled-in copy of `template()` is valid
+as it stands.
 """
 
 from __future__ import annotations
 
 import email.policy
 import email.utils
+import re
 from dataclasses import dataclass
 from email.message import EmailMessage
 from email.parser import BytesParser
-from typing import cast
+from typing import Final, cast
+
+GUIDE: Final = b"# mailfs:"
+# Not every "#" line: a body that opens with a Markdown heading is mail.
+_GUIDANCE: Final = re.compile(rb"\A(?:(?:" + re.escape(GUIDE) + rb"[^\n]*)?\n)+")
+TEMPLATE_HEADERS: Final = (
+    "From",
+    "To",
+    "Cc",
+    "Bcc",
+    "Reply-To",
+    "Subject",
+    "In-Reply-To",
+    "References",
+)
 
 
 class ComposeError(ValueError):
     pass
+
+
+def template(address: str) -> bytes:
+    """A message to copy and fill in: every header mailfs reads, From set."""
+    headers = "".join(f"{h}: {address if h == 'From' else ''}\n" for h in TEMPLATE_HEADERS)
+    guide = (
+        "Fill in the headers; empty ones are dropped. Addresses are comma-separated.",
+        "These lines are removed before sending. Write the body below them.",
+        "Copy this file into send/ under any name: it is a draft, kept across restarts.",
+        "Rename the draft to NAME.final to send it. Only that rename sends.",
+    )
+    lines = "".join(f"{GUIDE.decode()} {line}\n" for line in guide)
+    return f"{headers}\n{lines}\n".encode()
+
+
+def strip_guidance(raw: bytes) -> bytes:
+    """`raw` without the guidance lines and blank lines at the top of its body."""
+    head, sep, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
+    top = _GUIDANCE.match(body)
+    if not sep or top is None or GUIDE not in top.group():
+        return raw
+    return head + sep + body[top.end() :]
+
+
+def _drop_empty_headers(msg: EmailMessage) -> None:
+    empty = {name for name, value in msg.items() if not str(value).strip()}
+    for name in empty:
+        kept = [v for v in msg.get_all(name, []) if str(v).strip()]
+        del msg[name]
+        for value in kept:
+            msg[name] = value
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,10 +95,13 @@ def compose(raw: bytes, *, default_from: str, now: float | None = None) -> Outgo
         raise ComposeError("the file is empty")
     msg = cast(
         "EmailMessage",
-        BytesParser(policy=email.policy.default).parsebytes(raw.replace(b"\r\n", b"\n")),
+        BytesParser(policy=email.policy.default).parsebytes(
+            strip_guidance(raw.replace(b"\r\n", b"\n"))
+        ),
     )
     if msg.defects and not msg.keys():
         raise ComposeError(f"no headers found: {msg.defects}")
+    _drop_empty_headers(msg)
 
     if "Content-Type" not in msg and not msg.is_multipart():
         payload = msg.get_payload(decode=True)

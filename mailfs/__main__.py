@@ -25,6 +25,7 @@ import trio
 from . import config
 from .account import Account
 from .cache import Cache, CacheMode, generated_key
+from .drafts import Drafts
 from .fs import MailFs
 from .journal import Journal
 from .secrets import SecretError, read_secret
@@ -116,7 +117,7 @@ async def run(args: argparse.Namespace) -> int:
         except (OSError, SecretError) as exc:
             log.error("%s: no cache key, running without the cache: %s", cfg.name, exc)
             cache = None
-        accounts[cfg.name] = Account(cfg, journal, _on_change, cache)
+        accounts[cfg.name] = Account(cfg, journal, _on_change, cache, Drafts(state / "drafts"))
 
     try:
         allowed = [pwd.getpwnam(name) for name in args.allow_user]
@@ -135,6 +136,7 @@ async def run(args: argparse.Namespace) -> int:
         )
     else:
         fs = MailFs(accounts)
+    await fs.load_drafts()
 
     async def supervise(acct: Account) -> None:
         # Account.run supervises its own loops; this is the last line, so an

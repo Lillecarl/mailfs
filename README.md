@@ -8,7 +8,7 @@ $ mailfs ~/mail &
 $ ls ~/mail/work/INBOX
 000412_Lunch-tomorrow.eml  000413_Re-deploy-window.eml
 $ mv ~/mail/work/INBOX/000412_Lunch-tomorrow.eml ~/mail/work/Archive/
-$ cp reply.eml ~/mail/work/send/          # sent when the file is closed
+$ cp reply.eml ~/mail/work/send/reply.final   # .final: sent when the file is closed
 ```
 
 ## Layout
@@ -18,7 +18,8 @@ One mount serves every account in the config.
 | Path | What it is |
 | --- | --- |
 | `<account>/<mailbox>/…/NNNNNN_Subject.eml` | One message, read-only. `NNNNNN` is the IMAP UID. |
-| `<account>/send/` | Write a message here to send it. |
+| `<account>/send/` | Drafts. Rename one to `NAME.final` to send it. |
+| `<account>/send/TEMPLATE.eml` | Read-only: a message with every header, to copy. |
 | `<account>/.mailfs/status` | JSON: connection, push, pause state, pending operations, errors. |
 | `<account>/.mailfs/ctl` | Write `pause`, `resume`, `commit`, `discard` or `sync`. |
 | `<account>/.mailfs/paused` | Present while paused. `touch` pauses; `rm` commits and resumes. |
@@ -54,25 +55,39 @@ Subject: Lunch?
 Plain text, UTF-8.
 ```
 
+Or start from `send/TEMPLATE.eml`. It lists every header mailfs reads, with
+`From` set to the account's address, and `# mailfs:` guidance lines at the
+top of the body. mailfs removes those lines and every empty header before
+sending, so a copy needs only `To` and a body.
+
 `From`, `Date` and `Message-ID` are filled in when absent. A body without a
 `Content-Type` is encoded as UTF-8 text. `Bcc` is removed from the copy sent
 and kept in the copy filed in Sent.
 
-The file is sent once, when it is closed after writing or when it is renamed
-into `send/`. If it cannot be sent, `close()` fails (`cp` reports it), and the
-file stays so you can see it. Remove it with `rm`. Write the message
-elsewhere and `cp` or `mv` it in: an editor that saves straight into `send/`
-sends on its first save.
+A file in `send/` is a draft. Closing it saves it, in
+`<state>/<account>/drafts/` (mode 0600), so it survives a restart. Only a
+name that ends in `.final` sends:
 
-A name that starts with a dot is never acted on, in `send/` or in a mailbox.
-Editor swap files and rsync temporaries are therefore safe.
+```console
+$ cp send/TEMPLATE.eml send/lunch.eml && $EDITOR send/lunch.eml
+$ mv send/lunch.eml send/lunch.final        # sends; the draft is gone
+$ cp ready.eml send/ready.final             # one step: sent on close
+```
+
+If the message cannot be sent, the rename fails (`Bad message` for a
+malformed message, `Input/output error` for a server error), the draft keeps its
+old name, and `.mailfs/status` names the reason in `send_error`.
+
+A name that starts with a dot is never acted on, in `send/` or in a mailbox,
+and is not saved. Editor swap files and rsync temporaries are therefore safe.
 
 ## Paused mode ("dry run")
 
 While an account is paused, nothing that changes the server is sent. Each
 operation is recorded in a journal, and the mount shows the result as if it
 had run: moved messages appear in their new mailbox, uploads appear as
-`pending-NNNN.eml`, and queued mail appears in `send/`.
+`pending-NNNN.eml`, and queued mail appears in `send/` under its name
+without `.final`.
 
 ```console
 $ touch ~/mail/work/.mailfs/paused        # or: echo pause > .mailfs/ctl
@@ -304,6 +319,9 @@ runs Dovecot and the NixOS service. Its phases prove:
 - **search:** a message delivered with "Räksmörgås" in its subject is found
   by `.search/raksmorgas fredag/` and read through the link, and prefix and
   column queries work;
+- **drafts:** a draft in `send/` survives a restart in a 0600 file, closing
+  it sends nothing, a bad `.final` rename fails and keeps the draft, and a
+  good one queues the send while paused;
 - **crash:** after a SIGKILL, the unit clears the dead mount and the restart
   serves again.
 

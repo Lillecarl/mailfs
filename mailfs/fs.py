@@ -1,15 +1,19 @@
 """The pyfuse3 operations.
 
     <mount>/<account>/<mailbox>/.../000042_Subject.eml   one message, read-only
-    <mount>/<account>/send/                              write a file here to send it
+    <mount>/<account>/send/                              drafts; rename one to NAME.final to send
+    <mount>/<account>/send/TEMPLATE.eml                  read-only: a message to copy
     <mount>/<account>/.mailfs/status                     JSON: connection, pause, pending ops
     <mount>/<account>/.mailfs/ctl                        write: pause resume commit discard sync
     <mount>/<account>/.mailfs/paused                     exists while paused; touch / rm
 
-Writes into a mailbox directory or `send/` are uploads: held in memory and
-acted on once, when the file is closed after writing or renamed to its final
-name. A name that starts with a dot is never acted on, so an editor's swap
-file or rsync's temporary is just a local scratch file.
+Writes into a mailbox directory or `send/` are uploads, held in memory. One
+in a mailbox is appended once, when the file is closed after writing or
+renamed to its final name. One in `send/` is a draft, saved on close to the
+account's state directory, and sent only under a name ending in `.final`:
+by a rename, or on close for a file created under that name (`cp`). A name
+that starts with a dot is never acted on, so an editor's swap file or
+rsync's temporary is just a local scratch file.
 
 An exception out of a handler other than FUSEError ends pyfuse3.main() and
 leaves a dead mount, so every handler goes through `_guard`.
@@ -32,7 +36,7 @@ from typing import TYPE_CHECKING, Concatenate, Final
 import pyfuse3
 
 from .account import REMOTE_ERRORS, StaleRef
-from .compose import ComposeError, compose
+from .compose import ComposeError, compose, template
 from .model import (
     Append,
     CreateMailbox,
@@ -54,6 +58,10 @@ log = logging.getLogger(__name__)
 
 TTL: Final = 1.0
 SEND_DIR: Final = "send"
+# The path of send/'s uploads in their keys: no mailbox can have it.
+SEND_PATH: Final = ("\0send",)
+TEMPLATE: Final = "TEMPLATE.eml"
+FINAL: Final = ".final"
 META_DIR: Final = ".mailfs"
 SEARCH_DIR: Final = ".search"
 # How long one query's results answer lookups before the index is asked again.
@@ -81,6 +89,7 @@ class K(Enum):
     META_FILE = "meta-file"
     SEND = "send"
     PENDING_SEND = "pending-send"
+    TEMPLATE = "template"
     UPLOAD = "upload"
     SEARCHES = "searches"
     """<account>/.search/: one directory per query looked up."""
@@ -159,7 +168,9 @@ def _guard[**P, R](
             raise pyfuse3.FUSEError(errno.ENOENT) from exc
         except ComposeError as exc:
             log.warning("%s: %s", fn.__name__, exc)
-            raise pyfuse3.FUSEError(errno.EINVAL) from exc
+            # Not EINVAL: mv reports that from rename(2) as "cannot move to
+            # a subdirectory of itself".
+            raise pyfuse3.FUSEError(errno.EBADMSG) from exc
         except REMOTE_ERRORS as exc:
             log.warning("%s: %s", fn.__name__, exc)
             raise pyfuse3.FUSEError(errno.EIO) from exc
@@ -186,6 +197,10 @@ def _tree(view: View) -> dict[tuple[str, ...], str | None]:
 
 def _scratch(name: str) -> bool:
     return name.startswith(".")
+
+
+def _final(name: str) -> bool:
+    return name.endswith(FINAL) and not _scratch(name)
 
 
 class MailFs(pyfuse3.Operations):
@@ -218,6 +233,14 @@ class MailFs(pyfuse3.Operations):
         self._recent: dict[str, list[str]] = {}
         # (account, query) -> (when, link name -> target).
         self._hits: dict[tuple[str, str], tuple[float, dict[str, str]]] = {}
+
+    async def load_drafts(self) -> None:
+        """Put each account's saved drafts back in send/. Call before mounting."""
+        for name, acct in self.accounts.items():
+            if acct.drafts is None:
+                continue
+            for draft, data in (await acct.drafts.load()).items():
+                self._uploads[(K.UPLOAD, name, SEND_PATH, draft)] = Upload(bytearray(data))
 
     async def _search(self, account: str, query: str, *, fresh: bool = False) -> dict[str, str]:
         """A query's results as symlinks: rank-prefixed name -> relative target."""
@@ -316,6 +339,7 @@ class MailFs(pyfuse3.Operations):
                 acct = self._account(account)
                 for name in acct.view.sends:
                     out[name] = (K.PENDING_SEND, account, (), name)
+                out[TEMPLATE] = (K.TEMPLATE, account, (), TEMPLATE)
             case K.SEARCHES:
                 for query in self._recent.get(account, []):
                     out[query] = (K.SEARCH, account, (query,), "")
@@ -340,13 +364,12 @@ class MailFs(pyfuse3.Operations):
 
     @staticmethod
     def _upload_key(parent: Key, name: str) -> Key:
-        # The send dir's uploads live under a path no mailbox can have.
-        path = ("\0send",) if parent[0] is K.SEND else parent[2]
+        path = SEND_PATH if parent[0] is K.SEND else parent[2]
         return (K.UPLOAD, parent[1], path, name)
 
     @staticmethod
     def _upload_parent(key: Key) -> Key:
-        if key[2] == ("\0send",):
+        if key[2] == SEND_PATH:
             return (K.SEND, key[1], (), "")
         return (K.BOX, key[1], key[2], "")
 
@@ -388,6 +411,9 @@ class MailFs(pyfuse3.Operations):
                     raise pyfuse3.FUSEError(errno.ENOENT)
                 mode = stat.S_IFREG | 0o444
                 size = len(op.stored)
+            case K.TEMPLATE:
+                mode = stat.S_IFREG | 0o444
+                size = len(template(self._account(key[1]).cfg.address))
             case K.UPLOAD:
                 upload = self._uploads.get(key)
                 if upload is None:
@@ -595,6 +621,12 @@ class MailFs(pyfuse3.Operations):
                     raise pyfuse3.FUSEError(errno.ENOENT)
                 self._handles[fh] = Handle(key, HandleKind.READ, op.stored)
                 return pyfuse3.FileInfo(fh=fh)
+            case K.TEMPLATE:
+                if writing:
+                    raise pyfuse3.FUSEError(errno.EACCES)
+                data = template(self._account(key[1]).cfg.address)
+                self._handles[fh] = Handle(key, HandleKind.READ, data)
+                return pyfuse3.FileInfo(fh=fh)
             case K.UPLOAD:
                 upload = self._uploads.get(key)
                 if upload is None:
@@ -680,40 +712,66 @@ class MailFs(pyfuse3.Operations):
         handle = self._handles.get(fh)
         if handle is None or handle.upload is None:
             return
-        await self._deliver(handle.key)
+        key = handle.key
+        if key[2] == SEND_PATH and not _final(key[3]):
+            await self._save_draft(key)
+        else:
+            await self._deliver(key)
 
     @_guard
     async def release(self, fh: int) -> None:
         self._handles.pop(fh, None)
 
+    async def _save_draft(self, key: Key) -> None:
+        upload = self._uploads.get(key)
+        drafts = self._account(key[1]).drafts
+        if upload is None or not upload.dirty or drafts is None:
+            return
+        await drafts.save(key[3], bytes(upload.data))
+        upload.dirty = False
+
+    async def _send(self, acct: Account, name: str, data: bytes) -> None:
+        """Send `data`, or queue it when paused. The reason for a failure goes
+        to `.mailfs/status`, since errno alone cannot carry it."""
+        try:
+            out = compose(data, default_from=acct.cfg.address)
+            await acct.submit(
+                Send(
+                    name=name.removesuffix(FINAL),
+                    sender=out.sender,
+                    recipients=out.recipients,
+                    wire=out.wire,
+                    stored=out.stored,
+                    subject=out.subject,
+                )
+            )
+        except (ComposeError, *REMOTE_ERRORS) as exc:
+            acct.send_error = f"{name}: {exc}"
+            raise
+        acct.send_error = None
+
     async def _deliver(self, key: Key) -> None:
-        """Act on an upload once: append it, or send it. Errors reach close()."""
+        """Act on an upload once: append it, or send a `.final` one. Errors
+        reach close()."""
         upload = self._uploads.get(key)
         if upload is None or not upload.dirty or not upload.data or _scratch(key[3]):
             return
         upload.dirty = False
         acct = self._account(key[1])
         data = bytes(upload.data)
-        if key[2] == ("\0send",):
-            out = compose(data, default_from=acct.cfg.address)
-            op: Send | Append = Send(
-                name=key[3],
-                sender=out.sender,
-                recipients=out.recipients,
-                wire=out.wire,
-                stored=out.stored,
-                subject=out.subject,
-            )
+        if key[2] == SEND_PATH:
+            await self._send(acct, key[3], data)
         else:
             mailbox = self._mailbox_of(acct, key[2])
             if mailbox is None:
                 raise pyfuse3.FUSEError(errno.EPERM)
-            op = Append(
-                mailbox,
-                data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"),
-                frozenset({"\\Seen"}),
+            await acct.submit(
+                Append(
+                    mailbox,
+                    data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"),
+                    frozenset({"\\Seen"}),
+                )
             )
-        await acct.submit(op)
         del self._uploads[key]
 
     # Removal and renames --------------------------------------------------
@@ -727,6 +785,9 @@ class MailFs(pyfuse3.Operations):
         match child[0]:
             case K.UPLOAD:
                 del self._uploads[child]
+                drafts = self._account(child[1]).drafts
+                if child[2] == SEND_PATH and drafts is not None:
+                    await drafts.remove(child[3])
             case K.MESSAGE:
                 acct, entry = self._message(child)
                 if not isinstance(entry.source, MessageRef):
@@ -764,13 +825,7 @@ class MailFs(pyfuse3.Operations):
             raise pyfuse3.FUSEError(errno.EXDEV)
         match child[0]:
             case K.UPLOAD:
-                if new_parent[0] not in (K.BOX, K.SEND):
-                    raise pyfuse3.FUSEError(errno.EPERM)
-                new_key = self._upload_key(new_parent, new_name)
-                upload = self._uploads.pop(child)
-                upload.dirty = True
-                self._uploads[new_key] = upload
-                await self._deliver(new_key)
+                await self._rename_upload(child, new_parent, new_name)
             case K.MESSAGE:
                 if new_parent[0] is not K.BOX or new_parent[2] == child[2]:
                     # The name is derived from UID and subject; it cannot be chosen.
@@ -789,6 +844,29 @@ class MailFs(pyfuse3.Operations):
                 await acct.submit(RenameMailbox(old, new))
             case _:
                 raise pyfuse3.FUSEError(errno.EPERM)
+
+    async def _rename_upload(self, child: Key, new_parent: Key, new_name: str) -> None:
+        if new_parent[0] not in (K.BOX, K.SEND):
+            raise pyfuse3.FUSEError(errno.EPERM)
+        acct = self._account(child[1])
+        upload = self._uploads[child]
+        to_send = new_parent[0] is K.SEND
+        if to_send and _final(new_name):
+            # On failure the draft stays where it was, under its old name.
+            await self._send(acct, new_name, bytes(upload.data))
+            del self._uploads[child]
+        else:
+            new_key = self._upload_key(new_parent, new_name)
+            del self._uploads[child]
+            self._uploads[new_key] = upload
+            upload.dirty = True
+            if to_send:
+                await self._save_draft(new_key)
+            else:
+                await self._deliver(new_key)
+        same = to_send and new_name == child[3]
+        if child[2] == SEND_PATH and acct.drafts is not None and not same:
+            await acct.drafts.remove(child[3])
 
     @_guard
     async def readlink(self, inode: int, ctx: pyfuse3.RequestContext) -> bytes:

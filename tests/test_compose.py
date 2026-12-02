@@ -5,7 +5,7 @@ import email.policy
 
 import pytest
 
-from mailfs.compose import ComposeError, compose
+from mailfs.compose import ComposeError, compose, strip_guidance, template
 
 
 def test_minimal_hand_written() -> None:
@@ -41,3 +41,33 @@ def test_keeps_explicit_from_and_dedups() -> None:
 def test_rejects(raw: bytes, match: str) -> None:
     with pytest.raises(ComposeError, match=match):
         compose(raw, default_from="me@example.net")
+
+
+def test_template_filled_in_sends() -> None:
+    raw = template("me@example.net").replace(b"\nTo: \n", b"\nTo: ann@example.org\n")
+    raw = raw.replace(b"Subject: \n", b"Subject: Hi\n") + b"Hello Ann.\n"
+    out = compose(raw, default_from="other@example.net")
+    assert out.sender == "me@example.net"
+    assert out.recipients == ("ann@example.org",)
+    assert b"mailfs:" not in out.stored
+    for empty in (b"Cc:", b"Bcc:", b"Reply-To:", b"In-Reply-To:", b"References:"):
+        assert empty not in out.stored
+    parsed = email.message_from_bytes(out.wire, policy=email.policy.default)
+    assert parsed.get_content().strip() == "Hello Ann."  # type: ignore[attr-defined]
+
+
+def test_template_unfilled_is_refused() -> None:
+    with pytest.raises(ComposeError, match="no recipients"):
+        compose(template("me@example.net"), default_from="me@example.net")
+
+
+def test_keeps_a_markdown_heading() -> None:
+    raw = b"To: a@x.org\n\n# Agenda\n\n- lunch\n"
+    assert strip_guidance(raw) == raw
+    out = compose(raw, default_from="me@example.net")
+    assert b"# Agenda" in out.wire
+
+
+def test_strips_only_leading_guidance() -> None:
+    raw = b"To: a@x.org\n\n# mailfs: one\n\n# mailfs: two\nbody\n# mailfs: kept\n"
+    assert strip_guidance(raw) == b"To: a@x.org\n\nbody\n# mailfs: kept\n"

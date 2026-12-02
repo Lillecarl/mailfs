@@ -63,6 +63,7 @@ from .model import (
 
 if TYPE_CHECKING:
     from .config import AccountConfig
+    from .drafts import Drafts
     from .journal import Journal
 
 log = logging.getLogger(__name__)
@@ -159,11 +160,15 @@ class Account:
         journal: Journal,
         on_change: ChangeListener,
         cache: Cache | None = None,
+        drafts: Drafts | None = None,
     ) -> None:
         self.cfg = cfg
         self.name = cfg.name
         self.journal = journal
         self.cache = cache
+        self.drafts = drafts
+        # Why the last `.final` rename in send/ failed; None once one succeeds.
+        self.send_error: str | None = None
         self._prefetch_wake = anyio.Event()
         # Bodies of messages moved through mailfs, by their new ref: carried
         # over to the new UID's row once a resync has created it.
@@ -836,6 +841,7 @@ class Account:
             "push": self.watching,
             "pending": [describe(op) for op in self.journal.ops],
             "last_error": self.journal.last_error,
+            "send_error": self.send_error,
             "error": self.error,
             "mailboxes": {n: len(b.messages) for n, b in sorted(self.mailboxes.items())},
             "cache": {

@@ -34,10 +34,14 @@ in
       script = ../tests/vm/search.py;
       after = [ "offline" ];
     };
+    phases.drafts = {
+      script = ../tests/vm/drafts.py;
+      after = [ "search" ];
+    };
     # Last: it kills mailfs, and phases without an ordering may run at once.
     phases.crash = {
       script = ../tests/vm/crash.py;
-      after = [ "search" ];
+      after = [ "drafts" ];
     };
     nodes.machine =
       { config, pkgs, ... }:
@@ -83,6 +87,8 @@ in
           allowedUsers = [ "alice" ];
           accounts.local = {
             user = "mailuser";
+            # compose() wants an address; the login name alone is not one.
+            from = "mailuser@localhost";
             imap = {
               host = "127.0.0.1";
               port = 143;
