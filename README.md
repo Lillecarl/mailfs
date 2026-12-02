@@ -129,6 +129,32 @@ separate user does that, as for the password.
 `cache = "off"` keeps only an in-memory cache of recently opened bodies.
 `.mailfs/status` reports the cache's message, body and byte counts.
 
+## Search
+
+Every body the cache stores is indexed with SQLite FTS5, in the same
+transaction that stores it. The index lives in the encrypted database. Look a
+query up under `.search/` and it runs:
+
+```console
+$ ls ~/mail/work/.search/'raksmorgas fredag'
+001_INBOX+000412_Räksmörgås-på-fredag.eml
+$ cat ~/mail/work/.search/'subject:invoice 2026*'/001_*
+```
+
+- **Results** are symlinks to the messages, ranked best first by bm25,
+  weighted subject > sender > recipients > body. The `NNN_` prefix keeps that
+  order in `ls`. A link points at the message's current place, so `realpath`
+  answers "where is it".
+- **Syntax** is FTS5's: words (all must match), `"exact phrase"`, `prefix*`,
+  `OR`, `NOT`, and the columns `subject:`, `sender:`, `recipients:`, `body:`.
+  A query FTS5 rejects as syntax is searched again as plain words.
+- **Diacritics fold:** `raksmorgas` finds "räksmörgås". HTML-only mail is
+  indexed as its text, and attachment file names are indexed too.
+- **`ls .search`** lists the 20 most recent queries. `rmdir` forgets one.
+
+With `cache = "metadata"`, only bodies opened at least once are indexed.
+Without a cache there is no `.search`.
+
 ## Config
 
 `~/.config/mailfs/config.toml`:
@@ -275,6 +301,9 @@ runs Dovecot and the NixOS service. Its phases prove:
 - **offline:** with Dovecot stopped and mailfs restarted, that mail is still
   listed and readable from the cache, and neither subject nor body appears
   in the clear on disk;
+- **search:** a message delivered with "Räksmörgås" in its subject is found
+  by `.search/raksmorgas fredag/` and read through the link, and prefix and
+  column queries work;
 - **crash:** after a SIGKILL, the unit clears the dead mount and the restart
   serves again.
 

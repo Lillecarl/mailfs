@@ -30,9 +30,14 @@ in
       script = ../tests/vm/offline.py;
       after = [ "isolation" ];
     };
+    phases.search = {
+      script = ../tests/vm/search.py;
+      after = [ "offline" ];
+    };
+    # Last: it kills mailfs, and phases without an ordering may run at once.
     phases.crash = {
       script = ../tests/vm/crash.py;
-      after = [ "offline" ];
+      after = [ "search" ];
     };
     nodes.machine =
       { config, pkgs, ... }:
