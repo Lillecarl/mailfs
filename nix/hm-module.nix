@@ -7,95 +7,10 @@
 
 let
   cfg = config.services.mailfs;
-  toml = pkgs.formats.toml { };
-
-  endpoint =
-    {
-      port,
-      tls,
-      what,
-    }:
-    {
-      host = lib.mkOption {
-        type = lib.types.str;
-        description = "${what} server host name.";
-      };
-      port = lib.mkOption {
-        type = lib.types.port;
-        default = port;
-        description = "${what} server port.";
-      };
-      tls = lib.mkOption {
-        type = lib.types.enum [
-          "tls"
-          "starttls"
-          "plain"
-        ];
-        default = tls;
-        description = "How the ${what} connection is encrypted.";
-      };
-    };
-
-  account =
-    { name, ... }:
-    {
-      options = {
-        user = lib.mkOption {
-          type = lib.types.str;
-          example = "me@example.org";
-          description = "Login name for IMAP and SMTP.";
-        };
-        from = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = "Me <me@example.org>";
-          description = "From for mail written without one. Defaults to `user`.";
-        };
-        imap = endpoint {
-          port = 993;
-          tls = "tls";
-          what = "IMAP";
-        };
-        smtp = endpoint {
-          port = 587;
-          tls = "starttls";
-          what = "SMTP submission";
-        };
-        # A string, never a Nix path: a path would copy the secret into the
-        # world-readable store.
-        passwordFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = lib.literalExpression ''config.sops.secrets."mail/${name}".path'';
-          description = ''
-            Absolute path of a file whose first line is the password, read at
-            start. Fits sops-nix and agenix. Give it as a string.
-          '';
-        };
-        passwordCommand = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = "pass show mail/${name}";
-          description = "Shell command whose first output line is the password.";
-        };
-      };
-    };
-
-  accountToml =
-    name: a:
-    lib.filterAttrs (_: v: v != null) {
-      inherit (a) user from;
-      imap_host = a.imap.host;
-      imap_port = a.imap.port;
-      imap_tls = a.imap.tls;
-      smtp_host = a.smtp.host;
-      smtp_port = a.smtp.port;
-      smtp_tls = a.smtp.tls;
-      password_file = a.passwordFile;
-      password_command = a.passwordCommand;
-    };
-
-  configFile = toml.generate "mailfs.toml" { accounts = lib.mapAttrs accountToml cfg.accounts; };
+  accounts = import ./accounts.nix { inherit lib; };
+  configFile = (pkgs.formats.toml { }).generate "mailfs.toml" {
+    accounts = lib.mapAttrs accounts.toToml cfg.accounts;
+  };
 in
 {
   options.services.mailfs = {
@@ -134,9 +49,15 @@ in
     };
 
     accounts = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule account);
+      type = lib.types.attrsOf (lib.types.submodule accounts.module);
       default = { };
-      description = "IMAP/SMTP accounts. The attribute name is the directory name.";
+      description = ''
+        IMAP/SMTP accounts. The attribute name is the directory name.
+
+        This service runs as the user, so every process of the user can read
+        what it reads. For a password the user's processes cannot read, use
+        the NixOS service (services.mailfs in the NixOS module) instead.
+      '';
     };
   };
 
@@ -147,16 +68,7 @@ in
         message = "services.mailfs: configure at least one account.";
       }
     ]
-    ++ lib.mapAttrsToList (name: a: {
-      assertion =
-        lib.length (
-          lib.filter (v: v != null) [
-            a.passwordFile
-            a.passwordCommand
-          ]
-        ) == 1;
-      message = "services.mailfs.accounts.${name}: set exactly one of passwordFile and passwordCommand.";
-    }) cfg.accounts;
+    ++ accounts.assertions "services.mailfs" cfg.accounts;
 
     home.packages = [ cfg.package ];
     xdg.configFile."mailfs/config.toml".source = configFile;
@@ -168,10 +80,10 @@ in
         Wants = [ "network-online.target" ];
         X-Restart-Triggers = [ "${configFile}" ];
       };
-      Service = {
+      Service = accounts.credentials cfg.accounts // {
         ExecStartPre = [
           # A mount left by a crash makes the mountpoint unusable; clear it first.
-          "-${cfg.fusermount} -uz ${lib.escapeShellArg cfg.mountPoint}"
+          "-${cfg.fusermount} -uqz${lib.escapeShellArg cfg.mountPoint}"
           "${lib.getExe' pkgs.coreutils "mkdir"} -p ${lib.escapeShellArg cfg.mountPoint}"
         ];
         ExecStart = lib.escapeShellArgs (
@@ -183,7 +95,7 @@ in
           ++ lib.optional cfg.paused "--paused"
           ++ [ cfg.mountPoint ]
         );
-        ExecStopPost = "-${cfg.fusermount} -uz ${lib.escapeShellArg cfg.mountPoint}";
+        ExecStopPost = "-${cfg.fusermount} -uqz${lib.escapeShellArg cfg.mountPoint}";
         Restart = "on-failure";
         RestartSec = 10;
         # The setuid fusermount3 first, then what a passwordCommand may call.
